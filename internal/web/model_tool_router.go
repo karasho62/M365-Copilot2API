@@ -1,6 +1,8 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -67,38 +69,92 @@ func compactSchemaNode(node any) any {
 	}
 }
 
+func toolDefName(tool map[string]any) string {
+	fn, ok := tool["function"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	name, _ := fn["name"].(string)
+	return strings.TrimSpace(name)
+}
+
+// compactToolDef trims verbose multi-paragraph prose descriptions in a single
+// tool schema while preserving 100% of tool name, parameter names, types,
+// enums, and required fields.
+func compactToolDef(tool map[string]any) map[string]any {
+	fn, ok := tool["function"].(map[string]any)
+	if !ok {
+		return tool
+	}
+	fnCopy := make(map[string]any, len(fn))
+	for k, v := range fn {
+		switch k {
+		case "description":
+			if s, ok := v.(string); ok {
+				fnCopy[k] = compactDescription(s, compactToolDescMaxRunes)
+			} else {
+				fnCopy[k] = v
+			}
+		case "parameters":
+			fnCopy[k] = compactSchemaNode(v)
+		default:
+			fnCopy[k] = v
+		}
+	}
+	tCopy := make(map[string]any, len(tool))
+	for k, v := range tool {
+		tCopy[k] = v
+	}
+	tCopy["function"] = fnCopy
+	return tCopy
+}
+
+// toolSchemaHashes maps each tool's function name to the first 16 hex chars
+// of SHA-256 of its marshaled compactToolDef representation.
+func toolSchemaHashes(tools []map[string]any) map[string]string {
+	hashes := make(map[string]string, len(tools))
+	for _, t := range tools {
+		name := toolDefName(t)
+		if name == "" {
+			continue
+		}
+		b, err := json.Marshal(compactToolDef(t))
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(b)
+		hashes[name] = hex.EncodeToString(sum[:])[:16]
+	}
+	return hashes
+}
+
+// compactContinuationToolDefs separates tools whose compacted schema hash
+// matches sentHashes from new or changed tools whose full compacted schema
+// must be emitted.
+func compactContinuationToolDefs(tools []map[string]any, sentHashes map[string]string) (cachedNames []string, newToolsJSON []byte, currentHashes map[string]string) {
+	currentHashes = toolSchemaHashes(tools)
+	var newTools []map[string]any
+	for _, t := range tools {
+		name := toolDefName(t)
+		if name != "" && sentHashes[name] != "" && sentHashes[name] == currentHashes[name] {
+			cachedNames = append(cachedNames, name)
+			continue
+		}
+		newTools = append(newTools, compactToolDef(t))
+	}
+	if len(newTools) > 0 {
+		newToolsJSON, _ = json.Marshal(newTools)
+	}
+	return cachedNames, newToolsJSON, currentHashes
+}
+
 // compactToolDefsJSON trims verbose multi-paragraph prose descriptions in tool
 // schemas while preserving 100% of tool names, parameter names, types, enums,
 // and required fields for accurate router/inline schema validation.
 func compactToolDefsJSON(tools []map[string]any) []byte {
 	compact := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
-		fn, ok := t["function"].(map[string]any)
-		if !ok {
-			compact = append(compact, t)
-			continue
-		}
-		fnCopy := make(map[string]any, len(fn))
-		for k, v := range fn {
-			switch k {
-			case "description":
-				if s, ok := v.(string); ok {
-					fnCopy[k] = compactDescription(s, compactToolDescMaxRunes)
-				} else {
-					fnCopy[k] = v
-				}
-			case "parameters":
-				fnCopy[k] = compactSchemaNode(v)
-			default:
-				fnCopy[k] = v
-			}
-		}
-		tCopy := make(map[string]any, len(t))
-		for k, v := range t {
-			tCopy[k] = v
-		}
-		tCopy["function"] = fnCopy
-		compact = append(compact, tCopy)
+		compact = append(compact, compactToolDef(t))
 	}
 	b, _ := json.Marshal(compact)
 	return b

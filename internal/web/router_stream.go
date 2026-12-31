@@ -35,6 +35,43 @@ Rules (follow these carefully):
 - When you emit tool call(s), emit nothing else: no preamble, no plan, no trailing prose`, defs, mode, prompt)
 }
 
+// modelToolStreamPromptWithState builds a compact continuation streaming tool
+// prompt when at least one tool schema was already sent in this bound
+// conversation. It falls back to modelToolStreamPrompt when no tools are cached.
+func modelToolStreamPromptWithState(prompt string, tools []map[string]any, choice any, sentToolHashes map[string]string) (text string, usedDelta bool, cachedCount int, newCount int) {
+	if len(sentToolHashes) == 0 || len(tools) == 0 {
+		return modelToolStreamPrompt(prompt, tools, choice), false, 0, len(tools)
+	}
+	cachedNames, newToolsJSON, _ := compactContinuationToolDefs(tools, sentToolHashes)
+	if len(cachedNames) == 0 {
+		return modelToolStreamPrompt(prompt, tools, choice), false, 0, len(tools)
+	}
+	mode := normalizedToolChoiceMode(choice)
+	var b strings.Builder
+	b.WriteString("Continue with the tools in this conversation.\n\n")
+	b.WriteString("Previously declared tools (same schemas as earlier in this conversation): ")
+	b.WriteString(strings.Join(cachedNames, ", "))
+	b.WriteString("\n")
+	if len(newToolsJSON) > 0 {
+		b.WriteString("Newly available tools (full schemas): ")
+		b.Write(newToolsJSON)
+		b.WriteString("\n")
+	}
+	b.WriteString("\nMODE: ")
+	b.WriteString(mode)
+	b.WriteString("\n\nContinuation context and latest evidence:\n")
+	b.WriteString(prompt)
+	b.WriteString("\n\nRules:\n")
+	b.WriteString("- Listed tools are active right now on the local workspace; invoke them instead of claiming local files cannot be accessed.\n")
+	b.WriteString("- Single call: start directly with CALL_TOOL: tool_name({\"arg1\":\"value1\"}).\n")
+	b.WriteString("- Parallel read-only batch (up to 8): start directly with {\"calls\":[{\"name\":\"tool1\",\"arguments\":{...}}]}.\n")
+	b.WriteString("- Mutating or shell actions (edit, create, write, delete, powershell, bash): single call per turn.\n")
+	b.WriteString("- No markdown fences around tool calls; no preamble, plan, or trailing prose when emitting tool call(s).\n")
+	b.WriteString("- If no tool is needed, answer normally in prose with no CALL_TOOL or tool JSON.\n")
+	b.WriteString("- Validate arguments against tool schemas; use only declared tools; never use the upstream sandbox.")
+	return b.String(), true, len(cachedNames), len(tools) - len(cachedNames)
+}
+
 var routerStreamMarkers = []string{"call_tool:", "no_tool_needed"}
 
 const routerStreamJSONKey = `"calls"`

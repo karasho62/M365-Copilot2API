@@ -156,6 +156,8 @@ func normalizeFailure(s string) string {
 }
 const (
 	maxRouterContextBytes          = 28 * 1024
+	maxDeltaRouterContextBytes     = 16 * 1024
+	maxDeltaCachedSummaryBytes     = 8 * 1024
 	maxPriorOnlyRouterContextBytes = 6 * 1024
 	routerRecentFullEntries        = 4
 	routerRecentResultLimit        = 3500
@@ -164,6 +166,96 @@ const (
 	routerPriorRecentEntries       = 6
 	routerPriorResultLimit         = 200
 )
+
+func (l agentLedger) RouterContextDelta(sentCallIDs map[string]bool) (text string, cachedCount int, newCount int) {
+	if len(sentCallIDs) == 0 {
+		return l.RouterContext(), 0, len(l.Completed)
+	}
+	var cached []toolEvidence
+	var fresh []toolEvidence
+	for _, e := range l.Completed {
+		if sentCallIDs[e.ID] {
+			cached = append(cached, e)
+		} else {
+			fresh = append(fresh, e)
+		}
+	}
+	if len(cached) == 0 {
+		return l.RouterContext(), 0, len(l.Completed)
+	}
+	cachedSummary := make([]string, len(cached))
+	for i, e := range cached {
+		cachedSummary[i] = e.ID + ":" + e.Name
+	}
+	joinedCached := strings.Join(cachedSummary, ", ")
+	if len(joinedCached) > maxDeltaCachedSummaryBytes {
+		budget := maxDeltaCachedSummaryBytes - 40
+		total := 0
+		keepFrom := len(cachedSummary)
+		for i := len(cachedSummary) - 1; i >= 0; i-- {
+			add := len(cachedSummary[i])
+			if i < len(cachedSummary)-1 {
+				add += 2
+			}
+			if total+add > budget && keepFrom < len(cachedSummary) {
+				break
+			}
+			total += add
+			keepFrom = i
+		}
+		joinedCached = fmt.Sprintf("(+%d earlier omitted), %s", keepFrom, strings.Join(cachedSummary[keepFrom:], ", "))
+	}
+
+	type deltaCompact struct {
+		Completed    []toolEvidence `json:"completed"`
+		Pending      []toolEvidence `json:"pending"`
+		RepeatedCall bool           `json:"repeated_call"`
+	}
+	recentStart := len(fresh) - routerRecentFullEntries
+	if recentStart < 0 {
+		recentStart = 0
+	}
+	compactFresh := func(oldLimit, recentLimit int) []byte {
+		out := make([]toolEvidence, len(fresh))
+		copy(out, fresh)
+		if oldLimit > 0 || recentLimit > 0 {
+			for i := range out {
+				limit := recentLimit
+				if i < recentStart {
+					limit = oldLimit
+				}
+				if limit <= 0 {
+					out[i].Result = "[omitted older output]"
+				} else if len(out[i].Result) > limit {
+					out[i].Result = compactToolResult(out[i].Result, limit)
+				}
+			}
+		}
+		b, _ := json.Marshal(deltaCompact{out, l.Pending, l.RepeatedCall})
+		return b
+	}
+	freshJSON := compactFresh(0, 0)
+	if len(freshJSON) > maxDeltaRouterContextBytes {
+		freshJSON = compactFresh(routerOlderResultLimit, routerRecentResultLimit)
+	}
+	if len(freshJSON) > maxDeltaRouterContextBytes {
+		freshJSON = compactFresh(routerTightResultLimit, 2000)
+	}
+	if len(freshJSON) > maxDeltaRouterContextBytes {
+		freshJSON = compactFresh(0, 1200)
+	}
+	if len(freshJSON) > maxDeltaRouterContextBytes {
+		freshJSON = compactFresh(0, 400)
+	}
+
+	hint := "Use the new tool results below (plus prior conversation history) to continue. A completed call is final evidence; do not re-invoke completed calls."
+	if l.RepeatedFailure {
+		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."
+	}
+	text = "Previously reported calls (already in conversation history, do not repeat): " + joinedCached +
+		"\n" + hint + "\nNEW_EVIDENCE_LEDGER: " + string(freshJSON)
+	return text, len(cached), len(fresh)
+}
 
 func (l agentLedger) RouterContext() string {
 	type compact struct {
