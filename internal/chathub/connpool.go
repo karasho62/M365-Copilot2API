@@ -69,6 +69,18 @@ func isStreamHubURL(wsURL string) bool {
 	return strings.Contains(strings.ToLower(wsURL), "/streamhub/")
 }
 
+func isAgentWSURL(wsURL string) bool {
+	if wsURL == "" {
+		return false
+	}
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return false
+	}
+	q := u.Query()
+	return q.Get("agent") == "Agent" || q.Get("gptId") != ""
+}
+
 func dialHeadersForURL(base http.Header, wsURL string) http.Header {
 	var h http.Header
 	if base != nil {
@@ -76,7 +88,7 @@ func dialHeadersForURL(base http.Header, wsURL string) http.Header {
 	} else {
 		h = make(http.Header)
 	}
-	if isStreamHubURL(wsURL) {
+	if isStreamHubURL(wsURL) || isAgentWSURL(wsURL) {
 		h.Set("Origin", "https://copilot.cloud.microsoft")
 		h.Set("Referer", "https://copilot.cloud.microsoft/")
 	}
@@ -92,10 +104,10 @@ func wsPoolProfileKey(wsURL string) string {
 		return ""
 	}
 	q := u.Query()
-	if q.Get("agent") == "" && q.Get("licenseType") == "" && q.Get("scenario") == "" && q.Get("disableMemory") == "" {
+	if q.Get("agent") == "" && q.Get("licenseType") == "" && q.Get("scenario") == "" && q.Get("disableMemory") == "" && q.Get("gptId") == "" {
 		return ""
 	}
-	return u.Path + "|agent=" + q.Get("agent") + "|lic=" + q.Get("licenseType") + "|scn=" + q.Get("scenario") + "|nomem=" + q.Get("disableMemory")
+	return u.Path + "|agent=" + q.Get("agent") + "|lic=" + q.Get("licenseType") + "|scn=" + q.Get("scenario") + "|nomem=" + q.Get("disableMemory") + "|gpt=" + q.Get("gptId")
 }
 
 func (p *ConnPool) key(oid, tid string) string { return oid + "|" + tid }
@@ -271,7 +283,7 @@ func (p *ConnPool) Idle(oid, tid string) int {
 }
 
 // IdleForURL returns how many pooled, still-fresh connections match the exact
-// account + WebSocket URL profile (agent/licenseType/scenario/disableMemory).
+// account + WebSocket URL profile (agent/licenseType/scenario/disableMemory/gptId).
 func (p *ConnPool) IdleForURL(oid, tid, wsURL string) int {
 	if p == nil {
 		return 0

@@ -370,6 +370,35 @@ const variants = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.
 // Additional FluxV4 StreamHub (protocol 1.0) variants required for Work IQ (agent=work).
 const streamHubExtraVariants = "feature.EnableTurnStateResolver,feature.IsStoringUserMessageAtTurnBeginEnabled,feature.IsReconnectReplayEnabled,feature.enableFluxV4Auto,feature.enableFluxV4DeepWork,feature.TextBasedSubscription,feature.UseChatStream,feature.enablesubscribe,feature.ForcePubSubStream,feature.EnableAuthErrorMessage,feature.EnableCIQDesktopDisplay,feature.enableescapehatchfluxv4,feature.enablestreamhubstop,feature.EnablePubSub,feature.EnableFluxV4CopilotActivityNotifications,feature.enableFluxV4,feature.EnableHelixForWork,feature.UsePayloadIdentifiers,feature.enableNameGenerationEarlyMessage,feature.EnableDeltaStreamingForNewCitation,MetricsSummaryEnabled,feature.EnableMessageExtensionAnnotations,3S.ProcessMECardTitleForEntityAnotation,feature.IsOpenApiAnnotationsEnabled,feature.EnableConnectorAnnotations,feature.turnOnWorkTabRecommendation"
 
+// Additional ChatHub variants live-verified for M365/Copilot Studio agents (agent=Agent).
+const agentExtraVariants = "feature.EnableHandoffBannerConversationFiltering,feature.IsAuthoritativeContentEnabled,feature.IsChainOfThoughtClassificationEnabled,feature.EnableChainOfThoughtClassification,feature.turnOnWorkTabRecommendation,feature.analyst_agent_parity,IncludeFederatedConnectorOS,EnableWorkIQToggle,feature.EnableConfirmationDialogEnhancedUXForFCC,feature.EnableAlwaysAllowForFCCConsequentialActions,feature.EnableInlineAuthForFCCInMainline,feature.returnNetworkInfoChatHub"
+
+const analystExtraVariants = "feature.EnableWebFluxV3,feature.enableanalystwithasync"
+
+const researcherExtraVariants = "feature.EnableResearcherClientPreferencesInGptContextIntializer,feature.EnableOutputFormatsCapabilityList,EnableSideloadedMosConnectors,feature.EnableReportOutputControl,feature.EnableForumInResearcherModelSelection,feature.EnableResearcherConvergedExecutionControls,feature.EnableResearcherResponseClassification,feature.EnableMinimumDeltaToPublish128,feature.EnableSourcesControlForAgents,EnableProviderIdMatchingForSyncGraphConnectors,feature.EnableTurnStateResolver,feature.IsStoringUserMessageAtTurnBeginEnabled,feature.IsReconnectReplayEnabled"
+
+// AgentTarget identifies an M365 or Copilot Studio agent to address over ChatHub.
+type AgentTarget struct {
+	ID              string         `json:"id"`
+	Source          string         `json:"source"`
+	Version         string         `json:"version,omitempty"`
+	Type            string         `json:"type,omitempty"`
+	CompliantName   string         `json:"compliantName,omitempty"`
+	GPTIdentifier   map[string]any `json:"gptIdentifier,omitempty"`
+	EnableWebSearch bool           `json:"enableWebSearch,omitempty"`
+}
+
+// InteractiveCard represents an actionable confirmation, auth, user-input, or
+// adaptive card returned by an M365/Copilot Studio agent turn.
+type InteractiveCard struct {
+	Kind        string         `json:"kind"` // "confirmation" | "auth" | "user_input" | "adaptive_card"
+	MessageType string         `json:"messageType,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	BodyText    string         `json:"bodyText,omitempty"`
+	AuthURL     string         `json:"authUrl,omitempty"`
+	Raw         map[string]any `json:"raw,omitempty"`
+}
+
 type Account struct {
 	AccessToken string
 	OID         string
@@ -401,6 +430,7 @@ type Request struct {
 	TimeZoneOffset         int
 	DeviceOS               string
 	FirstTokenTimeout      time.Duration
+	Agent                  *AgentTarget
 }
 
 type FeatureFlags struct {
@@ -462,6 +492,7 @@ type Result struct {
 	SpokenText                string
 	StorageMessageID          string
 	References                map[string]Reference
+	InteractiveCards          []InteractiveCard
 	Timestamps                Timestamps
 
 	// derived holds the event-derived views, which are only needed by a few
@@ -639,7 +670,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	if req.Tone == "" {
 		req.Tone = defaultTone
 	}
-	if req.FeatureFlags.WorkIQ {
+	if req.FeatureFlags.WorkIQ && !isAgentRequest(req) {
 		return c.chatStreamHub(ctx, acc, req, onDelta, onEvent)
 	}
 	firstTurn := req.Started
@@ -661,7 +692,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := buildWSURLWithProfile(c.wsBase(), acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
+	wsURL, err := buildWSURLForRequest(c.wsBase(), acc, req, requestID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -691,7 +722,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					conversationID := query.Get("ConversationId")
 					warmRequestID := query.Get("chatsessionid")
 					if sessionID != "" && conversationID != "" && warmRequestID != "" {
-						expectedURL, buildErr := buildWSURLWithProfile(c.wsBase(), acc, sessionID, conversationID, warmRequestID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
+						expectedReq := req
+						expectedReq.SessionID = sessionID
+						expectedReq.ConversationID = conversationID
+						expectedURL, buildErr := buildWSURLForRequest(c.wsBase(), acc, expectedReq, warmRequestID)
 						if buildErr == nil && websocketURLWithoutToken(expectedURL) == pooledURL {
 							// The WebSocket URL owns these IDs; report and send the same identity.
 							req.SessionID, req.ConversationID, requestID, wsURL = sessionID, conversationID, warmRequestID, pooledURL
@@ -712,9 +746,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancel()
 					warmReqID := uuid.NewString()
-					warmSID := uuid.NewString()
-					warmCID := uuid.NewString()
-					warmURL, _ := buildWSURLWithProfile(c.wsBase(), acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
+					warmReq := req
+					warmReq.SessionID = uuid.NewString()
+					warmReq.ConversationID = uuid.NewString()
+					warmURL, _ := buildWSURLForRequest(c.wsBase(), acc, warmReq, warmReqID)
 					c.Pool.Warm(warmCtx, acc, warmURL)
 				}()
 			}
@@ -722,7 +757,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	}
 	attachCh := make(chan error, 1)
 	if len(req.Attachments) > 0 {
-		_, _, effScenario := ResolveWSProfile(req.LicenseType, req.Scenario, req.FeatureFlags.WorkIQ)
+		var effScenario string
+		if isAgentRequest(req) {
+			effScenario = "officeweb"
+		} else {
+			_, _, effScenario = ResolveWSProfile(req.LicenseType, req.Scenario, req.FeatureFlags.WorkIQ)
+		}
 		go func() {
 			attachCh <- c.uploadAttachmentsWithScenario(ctx, acc, req.ConversationID, effScenario, req.Attachments)
 		}()
@@ -802,7 +842,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: ctx.Err()}
 		}
-		retryURL, buildErr := buildWSURLWithProfile(c.wsBase(), acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
+		retryURL, buildErr := buildWSURLForRequest(c.wsBase(), acc, req, requestID)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -1004,6 +1044,21 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	var spokenText string
 	var storageMessageID string
 	references := make(map[string]Reference)
+	var interactiveCards []InteractiveCard
+	seenCardKeys := make(map[string]bool)
+	recordCard := func(m map[string]any) {
+		card, ok := extractInteractiveCard(m)
+		if !ok {
+			return
+		}
+		key := interactiveCardDedupKey(card)
+		if seenCardKeys[key] {
+			return
+		}
+		seenCardKeys[key] = true
+		stopFirstTokenTimer()
+		interactiveCards = append(interactiveCards, card)
+	}
 	var firstServiceResponse bool
 
 	type wsRead struct {
@@ -1279,6 +1334,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 									}
 								}
 							}
+							if author == "bot" {
+								recordCard(m)
+							}
 							if author == "bot" && mt == "" && text != "" {
 								// ChatHub often sends the first visible text as a full snapshot,
 								// followed by cursor deltas. Emit only the unseen suffix.
@@ -1311,6 +1369,17 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 								if sr.CommandText != "" || sr.Text != "" {
 									suggestions = append(suggestions, sr)
 								}
+							}
+						}
+					}
+					if itemMsgs, ok := item["messages"].([]any); ok {
+						for _, mraw := range itemMsgs {
+							m, ok := mraw.(map[string]any)
+							if !ok {
+								continue
+							}
+							if author, _ := m["author"].(string); author == "bot" {
+								recordCard(m)
 							}
 						}
 					}
@@ -1385,6 +1454,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				if rateLimited(text) {
 					return Result{}, ErrRateLimitNotice
 				}
+				if text == "" && len(interactiveCards) > 0 {
+					text = summarizeInteractiveCards(interactiveCards)
+				}
 				if text == "" {
 					return Result{}, ErrEmptyCompletion
 				}
@@ -1409,6 +1481,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					SpokenText:                spokenText,
 					StorageMessageID:          storageMessageID,
 					References:                references,
+					InteractiveCards:          interactiveCards,
 					RawResult:                 rawResult,
 					Events:                    events,
 					derived:                   &derivedEvents{},
@@ -1419,9 +1492,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()
 						warmReqID := uuid.NewString()
-						warmSID := uuid.NewString()
-						warmCID := uuid.NewString()
-						warmURL, _ := buildWSURLWithProfile(c.wsBase(), acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
+						warmReq := req
+						warmReq.SessionID = uuid.NewString()
+						warmReq.ConversationID = uuid.NewString()
+						warmURL, _ := buildWSURLForRequest(c.wsBase(), acc, warmReq, warmReqID)
 						c.Pool.Warm(warmCtx, acc, warmURL)
 					}()
 				}
@@ -1496,6 +1570,95 @@ func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, 
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
 	return BuildWSURLWithProfile(acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory, false)
+}
+
+func BuildWSURLForRequest(acc Account, req Request, requestID string) (string, error) {
+	return buildWSURLForRequest(wsBase, acc, req, requestID)
+}
+
+func buildWSURLForRequest(base string, acc Account, req Request, requestID string) (string, error) {
+	if !isAgentRequest(req) {
+		return buildWSURLWithProfile(base, acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
+	}
+	if base == "" {
+		base = wsBase
+	}
+	effLicense := strings.TrimSpace(req.LicenseType)
+	if effLicense == "" || strings.EqualFold(effLicense, "Starter") || strings.EqualFold(effLicense, "Free") {
+		effLicense = "Premium"
+	}
+	routingKey := strings.TrimSpace(acc.OID)
+	if routingKey == "" {
+		routingKey = requestID
+	}
+	agentID := strings.TrimSpace(req.Agent.ID)
+	src := agentSource(req.Agent)
+	v := variants + "," + agentExtraVariants
+	if isAnalystAgent(req.Agent) {
+		v += "," + analystExtraVariants
+	}
+	if isResearcherAgent(req.Agent) {
+		v += "," + researcherExtraVariants
+	}
+
+	q := url.Values{}
+	q.Set("chatsessionid", requestID)
+	q.Set("clientrequestid", requestID)
+	q.Set("XRoutingParameterSessionKey", routingKey)
+	q.Set("X-SessionId", req.SessionID)
+	q.Set("ConversationId", req.ConversationID)
+	q.Set("access_token", acc.AccessToken)
+	q.Set("variants", v)
+	q.Set("source", `"officeweb"`)
+	q.Set("product", "Office")
+	q.Set("agentHost", "Bizchat.FullScreen")
+	q.Set("licenseType", effLicense)
+	q.Set("agent", "Agent")
+	q.Set("scenario", "officeweb")
+	q.Set("gptId", agentID+"@"+src)
+	if req.DisableMemory {
+		q.Set("disableMemory", "1")
+	}
+	q.Set("isEdu", "false")
+
+	return fmt.Sprintf("%s/%s@%s?%s", base, acc.OID, acc.TID, q.Encode()), nil
+}
+
+func isAgentRequest(req Request) bool {
+	return req.Agent != nil && strings.TrimSpace(req.Agent.ID) != ""
+}
+
+func agentSource(a *AgentTarget) string {
+	if a == nil {
+		return "MOS3"
+	}
+	if s := strings.TrimSpace(a.Source); s != "" {
+		return s
+	}
+	return "MOS3"
+}
+
+func isAnalystAgent(a *AgentTarget) bool {
+	if a == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.CompliantName), "AnalystAgent") ||
+		strings.HasSuffix(strings.ToLower(strings.TrimSpace(a.ID)), ".diceberry")
+}
+
+func isResearcherAgent(a *AgentTarget) bool {
+	if a == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.CompliantName), "ResearcherAgent") ||
+		strings.HasSuffix(strings.ToLower(strings.TrimSpace(a.ID)), ".dr_work")
+}
+
+func isCustomEngineAgent(a *AgentTarget) bool {
+	if a == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.Type), "CustomEngineCopilot")
 }
 
 func BuildWSURLWithProfile(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory, workIQ bool) (string, error) {
@@ -1912,26 +2075,27 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		break
 	}
 	optionsSets := buildOptionsSetsWithOptions(req.FeatureFlags, req.DisableCodeInterpreter)
+	allowedMessageTypes := []string{
+		"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
+		"InternalLoaderMessage", "Progress", "GeneratedCode",
+		"RenderCardRequest", "AdsQuery", "SemanticSerp",
+		"GenerateContentQuery", "GenerateGraphicArt", "SearchQuery",
+		"ConfirmationCard", "AuthError", "DeveloperLogs",
+		"TriggerPlugin", "HintInvocation", "MemoryUpdate",
+		"EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
+		"ResumeUserInputRequest", "TriggerUserInputRequest",
+		"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
+		"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
+	}
 	chatArg := map[string]any{
 		"source":              "officeweb",
 		"clientCorrelationId": requestID,
 		"sessionId":           req.SessionID,
 		"optionsSets":         optionsSets,
 		"options":             map[string]any{},
-		"allowedMessageTypes": []string{
-			"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
-			"InternalLoaderMessage", "Progress", "GeneratedCode",
-			"RenderCardRequest", "AdsQuery", "SemanticSerp",
-			"GenerateContentQuery", "GenerateGraphicArt", "SearchQuery",
-			"ConfirmationCard", "AuthError", "DeveloperLogs",
-			"TriggerPlugin", "HintInvocation", "MemoryUpdate",
-			"EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
-			"ResumeUserInputRequest", "TriggerUserInputRequest",
-			"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
-			"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
-		},
-		"sliceIds":         []any{},
-		"threadLevelGptId": map[string]any{},
+		"allowedMessageTypes": allowedMessageTypes,
+		"sliceIds":            []any{},
+		"threadLevelGptId":    map[string]any{},
 		// HAR evidence (report 01 F12): all 12 captured sessions send
 		// isStartOfSession=false even on the first turn; the WS URL
 		// already binds session/conversation identity.
@@ -1947,6 +2111,46 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"isSbsSupported":            true,
 		"renderReferencesBehindEOS": true,
 		"disconnectBehavior":        "continue",
+	}
+	if isAgentRequest(req) {
+		src := agentSource(req.Agent)
+		agentID := strings.TrimSpace(req.Agent.ID)
+		chatArg["threadLevelGptId"] = map[string]any{
+			"id":     agentID,
+			"source": src,
+		}
+		var gptObj map[string]any
+		if len(req.Agent.GPTIdentifier) > 0 {
+			gptObj = cloneMapAny(req.Agent.GPTIdentifier)
+		} else {
+			gptObj = map[string]any{
+				"id":     agentID,
+				"source": src,
+			}
+			if v := strings.TrimSpace(req.Agent.Version); v != "" {
+				gptObj["version"] = v
+			}
+		}
+		chatArg["gpts"] = []any{gptObj}
+		chatArg["optionsSets"] = buildAgentOptionsSets(req.Agent)
+		chatArg["allowedMessageTypes"] = append(allowedMessageTypes,
+			"BillingInfo", "CompleteExtension", "TriggerExtension",
+			"PromotedCapabilities", "NetworkInfo",
+		)
+		if req.Agent.EnableWebSearch && !req.DisableWebSearch {
+			chatArg["plugins"] = []any{map[string]any{"Id": "BingWebSearch", "Source": "BuiltIn"}}
+		} else if isCustomEngineAgent(req.Agent) || isResearcherAgent(req.Agent) {
+			delete(chatArg, "plugins")
+		} else if isAnalystAgent(req.Agent) && !req.DisableWebSearch {
+			chatArg["plugins"] = []any{map[string]any{"Id": "BingWebSearch", "Source": "BuiltIn"}}
+		} else {
+			delete(chatArg, "plugins")
+		}
+		if isResearcherAgent(req.Agent) {
+			delete(chatArg, "tone")
+		} else if strings.TrimSpace(req.Tone) == "" {
+			chatArg["tone"] = defaultTone
+		}
 	}
 	// Avalon (substrate.office.com) omits productThreadType (MOD 420272).
 	// if req.FeatureFlags.WorkIQ {
@@ -1988,6 +2192,397 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	b1, _ := json.Marshal(chat)
 	b2, _ := json.Marshal(metrics)
 	return string(b1) + rs + string(b2) + rs
+}
+
+func buildAgentOptionsSets(agent *AgentTarget) []any {
+	opts := []any{
+		"at_mention_plugins_enable",
+		"enable_confirmation_interstitial",
+		"enable_plugin_auth_interstitial",
+		"enable_request_response_interstitials",
+		"enable_response_action_processing",
+		"enterprise_flux_image",
+		"enterprise_flux_web",
+		"enterprise_flux_work",
+		"enterprise_toolbox_with_skdsstore",
+		"enterprise_pagination_support",
+		"search_result_progress_messages_with_search_queries",
+		"enable_search_result_progress_messages",
+		"flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch",
+		"rich_responses",
+		"gptvnorm2048",
+		"enterprise_flux_work_code_interpreter",
+		"cwc_code_interpreter_citation_fix",
+		"code_interpreter_interactive_charts",
+		"enterprise_code_interpreter_citation_fix",
+		"cwc_code_interpreter_interactive_charts_inline_image",
+		"code_interpreter_matplotlib_patching",
+		"enable_batch_token_processing",
+		"disable_cea_message_listener",
+		"update_textdoc_response_after_streaming",
+		"deepleo_networking_timeout_10minutes_canmore",
+		"enable_selective_url_redaction",
+		"agent_recommendations",
+		"enable_inferred_memory_read",
+		"flux_v3_references",
+		"flux_v3_references_entities",
+		"flux_v3_references_ci",
+		"add_filestore_filetype",
+		"cwc_code_interpreter_citation_sourceannotations",
+		"cwc_code_interpreter",
+		"cdxcwc_code_interpreter_hallucinated_url_filter",
+		"flux_v3_image_gen_enable_dimensions",
+		"flux_v3_image_gen_enable_non_watermarked_storage",
+		"flux_v3_image_gen_enable_icon_dimensions",
+		"flux_v3_image_gen_enable_system_text_with_params",
+		"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
+		"flux_v3_image_gen_enable_story",
+		"bizchat_enable_federated_connectors",
+		"pages_citations",
+		"pages_citations_multiturn",
+	}
+	if isAnalystAgent(agent) {
+		opts = append(opts, "enable_enterprisedeepleo_improved_networking")
+	}
+	return opts
+}
+
+func cloneMapAny(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = cloneValueAny(v)
+	}
+	return out
+}
+
+func cloneValueAny(v any) any {
+	switch z := v.(type) {
+	case map[string]any:
+		return cloneMapAny(z)
+	case []any:
+		cp := make([]any, len(z))
+		for i, item := range z {
+			cp[i] = cloneValueAny(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func isSensitiveCardKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "accesstoken", "access_token",
+		"refreshtoken", "refresh_token",
+		"idtoken", "id_token",
+		"authorization", "bearer",
+		"secret", "clientsecret", "client_secret",
+		"password", "apikey", "api_key",
+		"token", "cookie", "set-cookie",
+		"credential", "credentials",
+		"assertion", "codeverifier", "code_verifier":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeCardMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		if isSensitiveCardKey(k) {
+			continue
+		}
+		out[k] = sanitizeCardValue(v)
+	}
+	return out
+}
+
+func sanitizeCardValue(v any) any {
+	switch z := v.(type) {
+	case map[string]any:
+		return sanitizeCardMap(z)
+	case []any:
+		cp := make([]any, len(z))
+		for i, item := range z {
+			cp[i] = sanitizeCardValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func isInteractiveMessageType(mt string) bool {
+	switch mt {
+	case "ConfirmationCard", "TriggerConfirmation", "TriggerPluginAuth", "TriggerUserInputRequest", "RenderCardRequest":
+		return true
+	default:
+		return false
+	}
+}
+
+func interactiveCardKind(mt string) string {
+	switch mt {
+	case "TriggerPluginAuth":
+		return "auth"
+	case "ConfirmationCard", "TriggerConfirmation":
+		return "confirmation"
+	case "TriggerUserInputRequest":
+		return "user_input"
+	default:
+		return "adaptive_card"
+	}
+}
+
+func interactiveCardDedupKey(c InteractiveCard) string {
+	return c.Kind + "|" + c.MessageType + "|" + c.Title + "|" + c.BodyText + "|" + c.AuthURL
+}
+
+func extractAdaptiveCardBody(ac map[string]any) map[string]any {
+	if ac == nil {
+		return nil
+	}
+	if body, ok := ac["body"].(map[string]any); ok {
+		return body
+	}
+	if content, ok := ac["content"].(map[string]any); ok {
+		return content
+	}
+	if s, ok := ac["body"].(string); ok && strings.HasPrefix(strings.TrimSpace(s), "{") {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(s), &parsed) == nil {
+			return parsed
+		}
+	}
+	if s, ok := ac["content"].(string); ok && strings.HasPrefix(strings.TrimSpace(s), "{") {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(s), &parsed) == nil {
+			return parsed
+		}
+	}
+	return ac
+}
+
+func collectAdaptiveCardText(v any, out *[]string) {
+	switch z := v.(type) {
+	case []any:
+		for _, item := range z {
+			collectAdaptiveCardText(item, out)
+		}
+	case map[string]any:
+		if typ, _ := z["type"].(string); strings.EqualFold(typ, "TextBlock") {
+			if txt, _ := z["text"].(string); strings.TrimSpace(txt) != "" {
+				*out = append(*out, strings.TrimSpace(txt))
+			}
+		}
+		for _, key := range []string{"body", "items", "columns", "card", "content"} {
+			if child, ok := z[key]; ok {
+				collectAdaptiveCardText(child, out)
+			}
+		}
+	}
+}
+
+func findAdaptiveCardTitle(v any) string {
+	switch z := v.(type) {
+	case []any:
+		for _, item := range z {
+			if t := findAdaptiveCardTitle(item); t != "" {
+				return t
+			}
+		}
+	case map[string]any:
+		if t, _ := z["title"].(string); strings.TrimSpace(t) != "" {
+			if typ, _ := z["type"].(string); !strings.HasPrefix(typ, "Action.") {
+				return strings.TrimSpace(t)
+			}
+		}
+		if typ, _ := z["type"].(string); strings.EqualFold(typ, "TextBlock") {
+			weight, _ := z["weight"].(string)
+			size, _ := z["size"].(string)
+			if strings.EqualFold(weight, "Bolder") || strings.EqualFold(size, "Large") || strings.EqualFold(size, "ExtraLarge") || strings.EqualFold(size, "Medium") {
+				if txt, _ := z["text"].(string); strings.TrimSpace(txt) != "" {
+					return strings.TrimSpace(txt)
+				}
+			}
+		}
+		for _, key := range []string{"body", "items", "columns", "card", "content"} {
+			if child, ok := z[key]; ok {
+				if t := findAdaptiveCardTitle(child); t != "" {
+					return t
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractCardAuthURL(v any) string {
+	if z, ok := v.(map[string]any); ok {
+		if actions, ok := z["actions"].([]any); ok {
+			if u := extractCardAuthURL(actions); u != "" {
+				return u
+			}
+		}
+	}
+	switch z := v.(type) {
+	case []any:
+		for _, item := range z {
+			if u := extractCardAuthURL(item); u != "" {
+				return u
+			}
+		}
+	case map[string]any:
+		for _, key := range []string{"authUrl", "consentUrl", "authURL", "consentURL"} {
+			if u, _ := z[key].(string); strings.TrimSpace(u) != "" {
+				return strings.TrimSpace(u)
+			}
+		}
+		if typ, _ := z["type"].(string); strings.EqualFold(typ, "Action.OpenUrl") {
+			if u, _ := z["url"].(string); strings.TrimSpace(u) != "" {
+				return strings.TrimSpace(u)
+			}
+		}
+		if u, _ := z["url"].(string); strings.TrimSpace(u) != "" {
+			tu := strings.TrimSpace(u)
+			low := strings.ToLower(tu)
+			if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "http://") {
+				return tu
+			}
+		}
+		for _, child := range z {
+			if u := extractCardAuthURL(child); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+func hasInteractiveAdaptiveCardContent(v any) bool {
+	switch z := v.(type) {
+	case []any:
+		for _, item := range z {
+			if hasInteractiveAdaptiveCardContent(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		if actions, ok := z["actions"].([]any); ok && len(actions) > 0 {
+			return true
+		}
+		if typ, _ := z["type"].(string); strings.HasPrefix(typ, "Action.") || strings.HasPrefix(typ, "Input.") {
+			return true
+		}
+		for _, key := range []string{"authUrl", "consentUrl"} {
+			if u, _ := z[key].(string); strings.TrimSpace(u) != "" {
+				return true
+			}
+		}
+		for _, key := range []string{"body", "items", "columns", "card", "content"} {
+			if child, ok := z[key]; ok && hasInteractiveAdaptiveCardContent(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractInteractiveCard(m map[string]any) (InteractiveCard, bool) {
+	if m == nil {
+		return InteractiveCard{}, false
+	}
+	mt, _ := m["messageType"].(string)
+	isTypedInteractive := isInteractiveMessageType(mt)
+	rawCards, _ := m["adaptiveCards"].([]any)
+
+	if !isTypedInteractive && len(rawCards) == 0 {
+		return InteractiveCard{}, false
+	}
+
+	plainText, _ := m["text"].(string)
+	var title string
+	var textParts []string
+	var authURL string
+	hasInteractive := isTypedInteractive
+
+	for _, rc := range rawCards {
+		cardMap, ok := rc.(map[string]any)
+		if !ok {
+			continue
+		}
+		payload := extractAdaptiveCardBody(cardMap)
+		if !hasInteractive && hasInteractiveAdaptiveCardContent(payload) {
+			hasInteractive = true
+		}
+		if title == "" {
+			title = findAdaptiveCardTitle(payload)
+		}
+		collectAdaptiveCardText(payload, &textParts)
+		if authURL == "" {
+			authURL = extractCardAuthURL(payload)
+		}
+	}
+
+	if !hasInteractive {
+		return InteractiveCard{}, false
+	}
+
+	bodyText := strings.Join(textParts, "\n")
+	if bodyText == "" {
+		bodyText = strings.TrimSpace(plainText)
+	}
+	if title == "" {
+		if t, _ := m["title"].(string); strings.TrimSpace(t) != "" {
+			title = strings.TrimSpace(t)
+		}
+	}
+	if authURL == "" {
+		authURL = extractCardAuthURL(m)
+	}
+
+	return InteractiveCard{
+		Kind:        interactiveCardKind(mt),
+		MessageType: mt,
+		Title:       title,
+		BodyText:    bodyText,
+		AuthURL:     authURL,
+		Raw:         sanitizeCardMap(m),
+	}, true
+}
+
+func summarizeInteractiveCards(cards []InteractiveCard) string {
+	parts := make([]string, 0, len(cards))
+	for _, c := range cards {
+		label := c.Kind
+		if c.MessageType != "" {
+			label = c.MessageType
+		}
+		var seg string
+		switch {
+		case c.Title != "" && c.BodyText != "" && !strings.Contains(c.BodyText, c.Title):
+			seg = c.Title + ": " + c.BodyText
+		case c.BodyText != "":
+			seg = c.BodyText
+		case c.Title != "":
+			seg = c.Title
+		default:
+			seg = "[" + label + "]"
+		}
+		if c.AuthURL != "" && !strings.Contains(seg, c.AuthURL) {
+			seg += " (" + c.AuthURL + ")"
+		}
+		parts = append(parts, seg)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func buildOptionsSets(flags FeatureFlags) []any {
