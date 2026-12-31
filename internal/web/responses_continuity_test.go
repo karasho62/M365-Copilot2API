@@ -70,7 +70,7 @@ func (f *responsesRouterFake) websocketHandler(w http.ResponseWriter, r *http.Re
 			}
 			text := request.Arguments[0].Message.Text
 			reply := "Final answer: all three tool results were continued."
-			if strings.Contains(text, "You are a tool selection assistant") {
+			if (strings.Contains(text, "You are a tool selection assistant") || strings.Contains(text, "You may call tools while answering the user request below.")) && !strings.Contains(strings.ToLower(text), "the previous response was the internal routing marker") {
 				f.mu.Lock()
 				f.routerCalls++
 				round := f.routerCalls

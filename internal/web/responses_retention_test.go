@@ -12,8 +12,12 @@ import (
 )
 
 func TestResponsePrivateAliasesNotPublishedToMCP(t *testing.T) {
-	prior := mcp.GlobalToolRegistry.ListTools()
-	t.Cleanup(func() { mcp.GlobalToolRegistry.RegisterTools(prior) })
+	priorGlobal := mcp.GlobalToolRegistry.ListTools()
+	priorTenant := mcp.GlobalToolRegistry.ListToolsForTenant("tenant-a")
+	t.Cleanup(func() {
+		mcp.GlobalToolRegistry.RegisterTools(priorGlobal)
+		mcp.GlobalToolRegistry.MergeToolsForTenant("tenant-a", priorTenant)
+	})
 	o, err := (responsesRequest{Input: "delegate", Tools: []map[string]any{
 		namespaceFunction("private_test", "spawn_agent"),
 		{"type": "function", "name": "ns_caller_declared_literal", "parameters": map[string]any{"type": "object"}},
@@ -26,18 +30,23 @@ func TestResponsePrivateAliasesNotPublishedToMCP(t *testing.T) {
 	var decoded oaiReq
 	_ = json.Unmarshal(encoded, &decoded)
 	decoded.responsePrivateTools, _ = r.Context().Value(responsePrivateToolsKey{}).(map[string]bool)
-	buildAnswerRequest("test", "magic", decoded, agentLedger{}, "router", "", defaultRuntimeSettings(), chathub.FeatureFlags{}, chathubLocale{}, false)
+	buildAnswerRequest("test", "magic", decoded, agentLedger{}, "router", "", "tenant-a", defaultRuntimeSettings(), chathub.FeatureFlags{}, chathubLocale{}, false)
 	var private map[string]any
 	_ = json.Unmarshal(o.Tools[0].Function, &private)
 	foundLiteral := false
-	for _, tool := range mcp.GlobalToolRegistry.ListTools() {
+	for _, tool := range mcp.GlobalToolRegistry.ListToolsForTenant("tenant-a") {
 		if tool.Name == private["name"] {
-			t.Fatal("private namespaced alias entered the global MCP registry")
+			t.Fatal("private namespaced alias entered the tenant MCP registry")
 		}
 		foundLiteral = foundLiteral || tool.Name == "ns_caller_declared_literal"
 	}
 	if !foundLiteral {
-		t.Fatal("ordinary MCP registration was changed")
+		t.Fatal("ordinary tenant MCP registration was changed")
+	}
+	for _, tool := range mcp.GlobalToolRegistry.ListTools() {
+		if tool.Name == private["name"] || tool.Name == "ns_caller_declared_literal" {
+			t.Fatalf("tenant-scoped tool %q leaked into unscoped MCP registry", tool.Name)
+		}
 	}
 }
 

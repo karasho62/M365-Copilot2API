@@ -108,7 +108,8 @@ func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request
 
 func (f *continuityFake) reply(prompt string) string {
 	if f.multiFileMode {
-		if strings.Contains(prompt, "You are a tool selection assistant") {
+		isRouterTurn := (strings.Contains(prompt, "You are a tool selection assistant") || strings.Contains(prompt, "You may call tools while answering the user request below.")) && !strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker")
+		if isRouterTurn {
 			switch {
 			case !strings.Contains(strings.ToLower(prompt), "read readme.md and glossary.md"):
 				return "NO_TOOL_NEEDED"
@@ -144,9 +145,10 @@ func continuityReply(prompt string) string {
 	if strings.Contains(prompt, "Repair this tool routing output") {
 		return `{"calls":[{"name":"get_order","arguments":{"order_id":"SO-17"}}]}`
 	}
-	if strings.Contains(prompt, "You are a tool selection assistant") {
+	isInlineStream := strings.Contains(prompt, "You may call tools while answering the user request below.") && !strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker")
+	if strings.Contains(prompt, "You are a tool selection assistant") || isInlineStream {
 		switch {
-		case strings.Contains(prompt, "Force initial router repair"):
+		case strings.Contains(prompt, "Force initial router repair") && !isInlineStream:
 			return "This tool decision needs repair."
 		case strings.Contains(prompt, "Which field changed"):
 			return "NO_TOOL_NEEDED"
@@ -321,8 +323,12 @@ func TestRouterConversationContinuityHandler(t *testing.T) {
 			if deletes != 0 {
 				t.Errorf("upstream deletions=%d, want zero for the bound conversation", deletes)
 			}
-			if repairs != 1 || noTools != 2 {
-				t.Errorf("repair calls=%d no-tool decisions=%d, want 1 and 2", repairs, noTools)
+			wantRepairs := 1
+			if stream {
+				wantRepairs = 0
+			}
+			if repairs != wantRepairs || noTools != 2 {
+				t.Errorf("repair calls=%d no-tool decisions=%d, want %d and 2", repairs, noTools, wantRepairs)
 			}
 
 			chat := func(explicitID string, messages []map[string]any, temp bool, user, sessionKey string) (continuityIdentity, string) {

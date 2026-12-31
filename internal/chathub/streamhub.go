@@ -835,7 +835,9 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 	attachCh := make(chan error, 1)
 	if len(req.Attachments) > 0 {
 		_, _, effScenario := ResolveWSProfile(req.LicenseType, req.Scenario, true)
-		go func() { attachCh <- c.uploadAttachments(ctx, acc, req.ConversationID, effScenario, req.Attachments) }()
+		go func() {
+			attachCh <- c.uploadAttachmentsWithScenario(ctx, acc, req.ConversationID, effScenario, req.Attachments)
+		}()
 	}
 
 	if conn == nil {
@@ -1533,10 +1535,10 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 			References:                references,
 			RawResult:                 rawResult,
 			Events:                    events,
-			Normalized:                NormalizeEvents(events),
-			Images:                    imgs,
+			derived:                   &derivedEvents{},
 			Timestamps:                ts,
 		}
+		result.SetImages(imgs)
 		if c.Pool != nil {
 			go func() {
 				warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

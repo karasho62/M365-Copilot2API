@@ -15,10 +15,46 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+// responseSweepInterval throttles the full-table sweep of responseMessages so a
+// busy gateway does not walk every tenant bucket on every request.
+const responseSweepInterval = 5 * time.Minute
+
+var (
+	responseSweepMu   sync.Mutex
+	lastResponseSweep time.Time
+)
+
+// sweepResponseBuckets drops entries older than an hour everywhere and deletes
+// the tenant+session keys that became empty, so the outer map cannot grow
+// without bound. Buckets that still hold a live entry are left untouched.
+func (s *Server) sweepResponseBuckets(now time.Time) {
+	responseSweepMu.Lock()
+	if now.Sub(lastResponseSweep) < responseSweepInterval {
+		responseSweepMu.Unlock()
+		return
+	}
+	lastResponseSweep = now
+	responseSweepMu.Unlock()
+
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	for ns, bucket := range s.responseMessages {
+		for k, h := range bucket {
+			if now.Sub(h.At) > time.Hour {
+				delete(bucket, k)
+			}
+		}
+		if len(bucket) == 0 {
+			delete(s.responseMessages, ns)
+		}
+	}
+}
 
 // responseNamespace builds the dual isolation key tenant\x00session so a
 // tenant can never read another tenant's response, and even within the same
@@ -179,6 +215,8 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	calls := map[int]*tcState{}
 	scanner := bufio.NewScanner(pr)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
+	var rawErrBody strings.Builder
+	var streamErrCode, streamErrMsg string
 	for scanner.Scan() {
 		if r.Context().Err() != nil {
 			return
@@ -188,7 +226,14 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			sawDone = true
 			continue
 		}
-		if sawDone || !strings.HasPrefix(line, "data: ") {
+		if !strings.HasPrefix(line, "data: ") {
+			if line != "" && !sawDone {
+				rawErrBody.WriteString(line)
+				rawErrBody.WriteByte('\n')
+			}
+			continue
+		}
+		if sawDone {
 			continue
 		}
 		var chunk map[string]any
@@ -196,6 +241,14 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			continue
 		}
 		if chunk["error"] != nil {
+			if e, ok := chunk["error"].(map[string]any); ok {
+				if c, _ := e["code"].(string); c != "" {
+					streamErrCode = c
+				}
+				if m, _ := e["message"].(string); m != "" {
+					streamErrMsg = m
+				}
+			}
 			streamFailure = safeResponseFailure(irw.status, chunk["error"])
 			streamErr = fmt.Errorf("inner chat stream reported an error")
 			continue
@@ -280,6 +333,30 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	case <-innerDone:
 	}
 	if r.Context().Err() != nil || writeErr != nil {
+		return
+	}
+	failCode, failMsg := streamErrCode, streamErrMsg
+	if failCode == "" && rawErrBody.Len() > 0 {
+		raw := []byte(rawErrBody.String())
+		failCode = openAIErrorCode(raw)
+		if failMsg == "" {
+			failMsg = errorMessage(raw, "")
+		}
+	}
+	if failCode == modelNotEntitledCode {
+		if failMsg == "" {
+			failMsg = "the requested model is not available for this account's license"
+		}
+		if model != "" && !strings.Contains(failMsg, fmt.Sprintf("model %q", model)) {
+			failMsg = fmt.Sprintf("model %q: %s", model, failMsg)
+		}
+		emit("response.failed", map[string]any{
+			"type": "response.failed",
+			"response": map[string]any{
+				"id": id, "object": "response", "status": "failed", "model": model,
+				"error": map[string]any{"code": failCode, "message": failMsg},
+			},
+		})
 		return
 	}
 	if scanner.Err() != nil || irw.status >= http.StatusBadRequest || innerErr != nil || streamErr != nil || !sawDone {
@@ -464,6 +541,7 @@ func (s *Server) responsesWithChatHandler(w http.ResponseWriter, r *http.Request
 	}
 	log.Printf("[responses-trace] id=%s stage=normalized stream=%t input_kind=%T messages=%d tools=%d callable_tools=%d previous=%t", requestIDFrom(r), body.Stream, body.Input, len(o.Messages), len(o.Tools), responseCallableToolCount(o.responseTools), body.PreviousResponseID != "")
 	o.responseParentID = body.PreviousResponseID
+	s.sweepResponseBuckets(time.Now())
 	if body.PreviousResponseID != "" {
 		if status, err := s.resumeResponse(r, &o, body.Input, body.PreviousResponseID); err != nil {
 			kind := "invalid_request_error"
@@ -481,7 +559,7 @@ func (s *Server) responsesWithChatHandler(w http.ResponseWriter, r *http.Request
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o, chat)
 	if status >= 400 {
-		writeResponsesError(w, status, "upstream_error", errorMessage(raw, "upstream protocol error"))
+		writeResponsesUpstreamError(w, status, raw)
 		return
 	}
 	if err != nil {
@@ -564,7 +642,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
 	if status >= 400 {
-		writeAnthropicError(w, status, "api_error", errorMessage(raw, "upstream protocol error"))
+		writeAnthropicUpstreamError(w, status, raw)
 		return
 	}
 	if err != nil {

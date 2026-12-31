@@ -727,8 +727,8 @@ func TestStreamHubImageOnlyCompletionAndArtifactExclusion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected image-only completion to succeed, got err=%v", err)
 		}
-		if len(res.Images) != 1 || res.Images[0] != designerURL {
-			t.Fatalf("res.Images = %v, want [%s]", res.Images, designerURL)
+		if imgs := res.ImageURLs(); len(imgs) != 1 || imgs[0] != designerURL {
+			t.Fatalf("res.ImageURLs() = %v, want [%s]", imgs, designerURL)
 		}
 	})
 
@@ -842,7 +842,7 @@ func TestStreamHubContinuationIgnoresPriorTurnReplay(t *testing.T) {
 	if res.Text != "BANANA" || streamed.String() != "BANANA" {
 		t.Fatalf("got res.Text=%q streamed=%q, want BANANA (prior turn ACK1 leaked)", res.Text, streamed.String())
 	}
-	if len(res.Images) != 0 {
-		t.Fatalf("prior turn image leaked into res.Images: %v", res.Images)
+	if imgs := res.ImageURLs(); len(imgs) != 0 {
+		t.Fatalf("prior turn image leaked into res.ImageURLs(): %v", imgs)
 	}
 }
