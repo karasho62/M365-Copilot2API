@@ -271,18 +271,35 @@ func (c *M365CloudClient) CleanupOldConversations(maxAge time.Duration, keepN in
 	return deleted, nil
 }
 
+type navPaneSnapshot struct {
+	Models      []selectorModel
+	ModelsFound bool
+	Agents      []discoveredAgent
+}
+
 func (c *M365CloudClient) fetchModelSelectorModels(ctx context.Context) ([]selectorModel, error) {
 	return c.fetchModelSelectorModelsContext(ctx)
 }
 
 func (c *M365CloudClient) fetchModelSelectorModelsContext(ctx context.Context) ([]selectorModel, error) {
+	snapshot, err := c.fetchNavPaneSnapshotContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !snapshot.ModelsFound {
+		return nil, errors.New("selector response did not return a model selector schema")
+	}
+	return snapshot.Models, nil
+}
+
+func (c *M365CloudClient) fetchNavPaneSnapshotContext(ctx context.Context) (navPaneSnapshot, error) {
 	accessToken, err := c.getAccessTokenContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("selector token unavailable: %w", err)
+		return navPaneSnapshot{}, fmt.Errorf("selector token unavailable: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, modelSelectorURL, strings.NewReader(`{"action":"RefreshNavPane"}`))
 	if err != nil {
-		return nil, fmt.Errorf("create selector request: %w", err)
+		return navPaneSnapshot{}, fmt.Errorf("create selector request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -295,35 +312,213 @@ func (c *M365CloudClient) fetchModelSelectorModelsContext(ctx context.Context) (
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("selector request failed: %w", err)
+		return navPaneSnapshot{}, fmt.Errorf("selector request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("selector endpoint returned HTTP %d", resp.StatusCode)
+		return navPaneSnapshot{}, fmt.Errorf("selector endpoint returned HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxModelSelectorBytes {
-		return nil, fmt.Errorf("selector response exceeds %d-byte size limit", maxModelSelectorBytes)
+		return navPaneSnapshot{}, fmt.Errorf("selector response exceeds %d-byte size limit", maxModelSelectorBytes)
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
-		return nil, errors.New("selector endpoint returned non-JSON content type")
+		return navPaneSnapshot{}, errors.New("selector endpoint returned non-JSON content type")
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxModelSelectorBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read selector response: %w", err)
+		return navPaneSnapshot{}, fmt.Errorf("read selector response: %w", err)
 	}
 	if len(body) > maxModelSelectorBytes {
-		return nil, fmt.Errorf("selector response exceeds %d-byte size limit", maxModelSelectorBytes)
+		return navPaneSnapshot{}, fmt.Errorf("selector response exceeds %d-byte size limit", maxModelSelectorBytes)
 	}
 	var root map[string]any
 	if err := json.Unmarshal(body, &root); err != nil {
-		return nil, errors.New("selector response JSON is invalid")
+		return navPaneSnapshot{}, errors.New("selector response JSON is invalid")
 	}
 	models, found := parseSelectorPayload(root)
-	if !found {
-		return nil, errors.New("selector response did not return a model selector schema")
+	agents := parseAgentListPayload(root)
+	return navPaneSnapshot{
+		Models:      models,
+		ModelsFound: found,
+		Agents:      agents,
+	}, nil
+}
+
+func parseAgentListPayload(root map[string]any) []discoveredAgent {
+	if root == nil {
+		return nil
 	}
-	return models, nil
+	var agentLists [][]any
+	var pluginLists [][]any
+	var walk func(any)
+	walk = func(value any) {
+		switch node := value.(type) {
+		case map[string]any:
+			for key, child := range node {
+				switch key {
+				case "agentList":
+					if list, ok := child.([]any); ok {
+						agentLists = append(agentLists, list)
+						continue
+					}
+				case "copilotPluginList":
+					if list, ok := child.([]any); ok {
+						pluginLists = append(pluginLists, list)
+						continue
+					}
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+
+	seen := make(map[string]struct{})
+	var agents []discoveredAgent
+	appendList := func(lists [][]any, defaultType string, allowBareID bool) {
+		for _, list := range lists {
+			for _, raw := range list {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				agent, ok := parseDiscoveredAgentItem(item, defaultType, allowBareID)
+				if !ok {
+					continue
+				}
+				key := strings.ToLower(agent.GPTID)
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+				agents = append(agents, agent)
+			}
+		}
+	}
+	appendList(agentLists, "", false)
+	appendList(pluginLists, "CopilotPlugin", true)
+
+	slices.SortFunc(agents, func(a, b discoveredAgent) int {
+		return strings.Compare(strings.ToLower(a.GPTID), strings.ToLower(b.GPTID))
+	})
+	return agents
+}
+
+func parseDiscoveredAgentItem(item map[string]any, defaultType string, allowBareID bool) (discoveredAgent, bool) {
+	gptIdentifier, _ := item["gptIdentifier"].(map[string]any)
+	gptID := selectorString(item, "gptId")
+	if gptID == "" && gptIdentifier != nil {
+		gptID = selectorString(gptIdentifier, "id")
+	}
+	if gptID == "" && allowBareID {
+		gptID = selectorString(item, "id")
+	}
+	if isIgnoredAgentID(gptID) {
+		return discoveredAgent{}, false
+	}
+
+	source := ""
+	version := ""
+	compliantAgentName := ""
+	if gptIdentifier != nil {
+		source = selectorString(gptIdentifier, "source")
+		version = selectorString(gptIdentifier, "version")
+		compliantAgentName = selectorString(gptIdentifier, "compliantAgentName")
+	}
+	if source == "" {
+		source = "MOS3"
+	}
+
+	agentType := selectorString(item, "type")
+	if agentType == "" {
+		agentType = defaultType
+	}
+	name := selectorString(item, "name")
+	displayName := selectorString(item, "displayName")
+	if displayName == "" {
+		displayName = name
+	}
+
+	var schemaName, environment string
+	if meta, ok := item["customEngineCopilotMetadata"].(map[string]any); ok {
+		schemaName = selectorString(meta, "schemaName")
+		environment = selectorString(meta, "environment", "environmentId")
+	}
+
+	isOwner, _ := item["isOwner"].(bool)
+	isPinned, _ := item["isPinned"].(bool)
+	isHidden, _ := item["isHidden"].(bool)
+	isStreamHubEligible, _ := item["isStreamHubEligible"].(bool)
+
+	return discoveredAgent{
+		GPTID:                  gptID,
+		Source:                 source,
+		Version:                version,
+		Type:                   agentType,
+		Name:                   name,
+		DisplayName:            displayName,
+		Description:            selectorString(item, "description"),
+		DeveloperName:          selectorString(item, "developerName"),
+		IsOwner:                isOwner,
+		IsPinned:               isPinned,
+		IsHidden:               isHidden,
+		AcquisitionState:       selectorString(item, "acquisitionState"),
+		BuilderName:            selectorString(item, "builderName"),
+		AppKind:                selectorString(item, "appKind"),
+		SchemaName:             schemaName,
+		Environment:            environment,
+		CompliantAgentName:     compliantAgentName,
+		IsStreamHubEligible:    isStreamHubEligible,
+		RequiredClientFeatures: selectorStringSlice(item, "requiredClientFeatures"),
+		GPTIdentifier:          cloneMapAny(gptIdentifier),
+		Path:                   selectorString(item, "path"),
+		LastUsedTime:           selectorStringOrNumber(item, "lastUsedTime"),
+	}, true
+}
+
+func isIgnoredAgentID(gptID string) bool {
+	switch strings.ToLower(strings.TrimSpace(gptID)) {
+	case "", "bizchat-as-gpt-scenario", "cwc-as-gpt-scenario":
+		return true
+	}
+	return false
+}
+
+func selectorStringSlice(item map[string]any, key string) []string {
+	raw, ok := item[key].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, elem := range raw {
+		if s, ok := elem.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func selectorStringOrNumber(item map[string]any, key string) string {
+	switch v := item[key].(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	case json.Number:
+		return v.String()
+	default:
+		return ""
+	}
 }
 
 func parseSelectorPayload(root map[string]any) ([]selectorModel, bool) {

@@ -541,8 +541,14 @@ func (s *Server) syncModelSelectors(ctx context.Context) (modelSyncResult, error
 		return modelSyncResult{}, errors.New("model selector sync is not initialized")
 	}
 	accounts := s.tokens.List()
+	discoveryEnabled := s.settings.get().agentDiscoveryEnabled()
+	agentsByAccount := make(map[string][]discoveredAgent)
+	agentFailed := 0
 	fetch := func(fetchCtx context.Context, account auth.AccountToken) ([]selectorModel, error) {
 		if account.RefreshToken == "" || account.TID == "" {
+			if discoveryEnabled {
+				agentFailed++
+			}
 			return nil, errors.New("account needs Microsoft 365 authorization")
 		}
 		clientID := strings.TrimSpace(account.ClientID)
@@ -555,9 +561,32 @@ func (s *Server) syncModelSelectors(ctx context.Context) (modelSyncResult, error
 		client := NewM365CloudClientWithRefresh(clientID, account.TID, account.RefreshToken, func(oldToken, newToken string) error {
 			return s.tokens.UpdateRefreshToken(account.ID, newToken, oldToken)
 		})
-		return client.fetchModelSelectorModelsContext(fetchCtx)
+		snapshot, err := client.fetchNavPaneSnapshotContext(fetchCtx)
+		if err != nil {
+			if discoveryEnabled {
+				agentFailed++
+			}
+			return nil, err
+		}
+		if discoveryEnabled {
+			agentsByAccount[account.ID] = snapshot.Agents
+		}
+		if !snapshot.ModelsFound {
+			return nil, errors.New("selector response did not return a model selector schema")
+		}
+		return snapshot.Models, nil
 	}
-	return s.settings.syncModelSelectors(ctx, accounts, fetch)
+	result, err := s.settings.syncModelSelectors(ctx, accounts, fetch)
+	if discoveryEnabled && len(agentsByAccount) > 0 {
+		agentResult, agentErr := s.settings.applyDiscoveredAgents(accounts, agentsByAccount, agentFailed)
+		if agentErr != nil {
+			log.Printf("[agent-sync] persist failed: %v", agentErr)
+		} else {
+			log.Printf("[agent-sync] synced_accounts=%d failed_accounts=%d discovered_agents=%d callable_agents=%d",
+				agentResult.SyncedAccounts, agentResult.FailedAccounts, agentResult.DiscoveredAgents, agentResult.CallableAgents)
+		}
+	}
+	return result, err
 }
 
 func (s *Server) StartModelSync(ctx context.Context) {

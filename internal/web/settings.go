@@ -45,55 +45,99 @@ var configurableCodexModels = []string{
 	"codex-auto-review",
 }
 
+const (
+	defaultAgentMCPDedicatedLimit = 12
+	maxAgentMCPDedicatedLimit     = 50
+)
+
+type manualAgentConfig struct {
+	Slug            string `json:"slug,omitempty"`
+	Name            string `json:"name"`
+	GPTID           string `json:"gptId"`
+	Source          string `json:"source,omitempty"`
+	Version         string `json:"version,omitempty"`
+	Type            string `json:"type,omitempty"`
+	Description     string `json:"description,omitempty"`
+	EnableWebSearch bool   `json:"enableWebSearch,omitempty"`
+	Pinned          bool   `json:"pinned,omitempty"`
+}
+
 type runtimeSettings struct {
-	MaxToolCallsPerTurn               int            `json:"maxToolCallsPerTurn"`
-	MaxToolRounds                     int            `json:"maxToolRounds"`
-	ContextWindow                     int            `json:"contextWindow"`
-	MaxOutputTokens                   int            `json:"maxOutputTokens"`
-	ChatTimeoutSeconds                int            `json:"chatTimeoutSeconds"`
-	FirstTokenTimeoutSeconds          int            `json:"firstTokenTimeoutSeconds"`
-	ImageTimeoutSeconds               int            `json:"imageTimeoutSeconds"`
-	LogLevel                          string         `json:"logLevel"`
-	DebugLogPath                      string         `json:"debugLogPath"`
-	ListenAddress                     string         `json:"listenAddress"`
-	ConfigPath                        string         `json:"configPath"`
-	TokenCachePath                    string         `json:"tokenCachePath"`
-	SessionCachePath                  string         `json:"sessionCachePath"`
-	OutboundProxy                     string         `json:"outboundProxy"`
-	ProxyPool                         []string       `json:"proxyPool,omitempty"`
-	ClientID                          string         `json:"clientId"`
-	Authority                         string         `json:"authority"`
-	RedirectURI                       string         `json:"redirectUri"`
-	Scope                             string         `json:"scope"`
-	ModelMappings                     []modelMapping `json:"modelMappings"`
-	ToolPlanningMode                  string         `json:"toolPlanningMode"`
-	RateLimitCooldownSeconds          int            `json:"rateLimitCooldownSeconds"`
-	TransientThrottledCooldownSeconds int            `json:"transientThrottledCooldownSeconds"`
-	Scenario                          string         `json:"scenario"`
-	MaxConversationMessages           int            `json:"maxConversationMessages"`
-	LicenseType                       string         `json:"licenseType"`
-	AccountConcurrencyLimit           int            `json:"accountConcurrencyLimit"`
-	EnableMemoryV2                    bool           `json:"enableMemoryV2"`
-	EnableDeepWork                    bool           `json:"enableDeepWork"`
-	EnableComputerUse                 bool           `json:"enableComputerUse"`
-	EnableRealtimeVoice               bool           `json:"enableRealtimeVoice"`
-	EnableSystemPromptOverride        bool           `json:"enableSystemPromptOverride"`
-	EnableDesignerImageGen4o          bool           `json:"enableDesignerImageGen4o"`
-	EnableCodeCanvas                  bool           `json:"enableCodeCanvas"`
-	EnableSydneyReconnect             bool           `json:"enableSydneyReconnect"`
-	EnableWorkIQ                      bool           `json:"enableWorkIQ"`
-	DisableFastWorkIQRouter           bool           `json:"disableFastWorkIQRouter,omitempty"`
-	WorkIQClientID                    string         `json:"workIQClientId"`
-	AutoStart                         bool           `json:"autoStart"`
+	MaxToolCallsPerTurn               int                 `json:"maxToolCallsPerTurn"`
+	MaxToolRounds                     int                 `json:"maxToolRounds"`
+	ContextWindow                     int                 `json:"contextWindow"`
+	MaxOutputTokens                   int                 `json:"maxOutputTokens"`
+	ChatTimeoutSeconds                int                 `json:"chatTimeoutSeconds"`
+	FirstTokenTimeoutSeconds          int                 `json:"firstTokenTimeoutSeconds"`
+	ImageTimeoutSeconds               int                 `json:"imageTimeoutSeconds"`
+	LogLevel                          string              `json:"logLevel"`
+	DebugLogPath                      string              `json:"debugLogPath"`
+	ListenAddress                     string              `json:"listenAddress"`
+	ConfigPath                        string              `json:"configPath"`
+	TokenCachePath                    string              `json:"tokenCachePath"`
+	SessionCachePath                  string              `json:"sessionCachePath"`
+	OutboundProxy                     string              `json:"outboundProxy"`
+	ProxyPool                         []string            `json:"proxyPool,omitempty"`
+	ClientID                          string              `json:"clientId"`
+	Authority                         string              `json:"authority"`
+	RedirectURI                       string              `json:"redirectUri"`
+	Scope                             string              `json:"scope"`
+	ModelMappings                     []modelMapping      `json:"modelMappings"`
+	ToolPlanningMode                  string              `json:"toolPlanningMode"`
+	RateLimitCooldownSeconds          int                 `json:"rateLimitCooldownSeconds"`
+	TransientThrottledCooldownSeconds int                 `json:"transientThrottledCooldownSeconds"`
+	Scenario                          string              `json:"scenario"`
+	MaxConversationMessages           int                 `json:"maxConversationMessages"`
+	LicenseType                       string              `json:"licenseType"`
+	AccountConcurrencyLimit           int                 `json:"accountConcurrencyLimit"`
+	EnableMemoryV2                    bool                `json:"enableMemoryV2"`
+	EnableDeepWork                    bool                `json:"enableDeepWork"`
+	EnableComputerUse                 bool                `json:"enableComputerUse"`
+	EnableRealtimeVoice               bool                `json:"enableRealtimeVoice"`
+	EnableSystemPromptOverride        bool                `json:"enableSystemPromptOverride"`
+	EnableDesignerImageGen4o          bool                `json:"enableDesignerImageGen4o"`
+	EnableCodeCanvas                  bool                `json:"enableCodeCanvas"`
+	EnableSydneyReconnect             bool                `json:"enableSydneyReconnect"`
+	EnableWorkIQ                      bool                `json:"enableWorkIQ"`
+	DisableFastWorkIQRouter           bool                `json:"disableFastWorkIQRouter,omitempty"`
+	WorkIQClientID                    string              `json:"workIQClientId"`
+	AutoStart                         bool                `json:"autoStart"`
+	DisableAgentDiscovery             bool                `json:"disableAgentDiscovery,omitempty"`
+	DisableDedicatedAgentTools        bool                `json:"disableDedicatedAgentTools,omitempty"`
+	AgentMCPDedicatedLimit            int                 `json:"agentMcpDedicatedLimit,omitempty"`
+	PinnedAgents                      []string            `json:"pinnedAgents,omitempty"`
+	AgentAllowlist                    []string            `json:"agentAllowlist,omitempty"`
+	AgentDenylist                     []string            `json:"agentDenylist,omitempty"`
+	ManualAgents                      []manualAgentConfig `json:"manualAgents,omitempty"`
+}
+
+func (c runtimeSettings) agentDiscoveryEnabled() bool {
+	return !c.DisableAgentDiscovery
+}
+
+func (c runtimeSettings) effectiveAgentMCPDedicatedLimit() int {
+	if c.DisableDedicatedAgentTools {
+		return 0
+	}
+	if c.AgentMCPDedicatedLimit <= 0 {
+		return defaultAgentMCPDedicatedLimit
+	}
+	if c.AgentMCPDedicatedLimit > maxAgentMCPDedicatedLimit {
+		return maxAgentMCPDedicatedLimit
+	}
+	return c.AgentMCPDedicatedLimit
 }
 
 type settingsStore struct {
-	mu             sync.RWMutex
-	toneSyncMu     sync.Mutex
-	selectorLoaded bool
-	selector       modelSelectorSnapshot
-	path           string
-	v              runtimeSettings
+	mu                  sync.RWMutex
+	toneSyncMu          sync.Mutex
+	agentSyncMu         sync.Mutex
+	selectorLoaded      bool
+	selector            modelSelectorSnapshot
+	agentRegistryLoaded bool
+	agentRegistry       agentRegistrySnapshot
+	path                string
+	v                   runtimeSettings
 }
 
 func envInt(name string, fallback int) int {
@@ -140,7 +184,8 @@ func defaultRuntimeSettings() runtimeSettings {
 			}
 			return false
 		}(),
-		WorkIQClientID: os.Getenv("M365_WORKIQ_CLIENT_ID"),
+		WorkIQClientID:         os.Getenv("M365_WORKIQ_CLIENT_ID"),
+		AgentMCPDedicatedLimit: defaultAgentMCPDedicatedLimit,
 	}
 }
 func settingsPath() string {
@@ -177,6 +222,8 @@ var openSettingsStore = sync.OnceValue(func() *settingsStore {
 	log.Printf("[settings] path=%s toolPlanningMode=%q", s.path, s.v.ToolPlanningMode)
 	if e := validateSettings(s.v, s.upstreamTones()...); e != nil {
 		log.Printf("[settings] invalid persisted settings: %v", e)
+	} else {
+		s.v.ManualAgents = normalizeManualAgents(s.v.ManualAgents)
 	}
 	return s
 })
@@ -279,6 +326,30 @@ func validateSettings(v runtimeSettings, additionalTones ...string) error {
 	if strings.TrimSpace(v.Scenario) == "" {
 		return fmt.Errorf("场景标识不能为空")
 	}
+	if v.AgentMCPDedicatedLimit < 0 || v.AgentMCPDedicatedLimit > maxAgentMCPDedicatedLimit {
+		return fmt.Errorf("agentMcpDedicatedLimit 必须为 0-%d", maxAgentMCPDedicatedLimit)
+	}
+	seenAgents := make(map[string]struct{}, len(v.ManualAgents))
+	for i, agent := range v.ManualAgents {
+		gptID := strings.TrimSpace(agent.GPTID)
+		if gptID == "" {
+			return fmt.Errorf("manualAgents[%d].gptId 不能为空", i)
+		}
+		if strings.TrimSpace(agent.Name) == "" {
+			return fmt.Errorf("manualAgents[%d].name 不能为空", i)
+		}
+		key := strings.ToLower(gptID)
+		if _, exists := seenAgents[key]; exists {
+			return fmt.Errorf("manualAgents[%d].gptId %q 重复", i, gptID)
+		}
+		seenAgents[key] = struct{}{}
+		if rawSlug := strings.TrimSpace(agent.Slug); rawSlug != "" && sanitizeAgentSlug(rawSlug) == "" {
+			return fmt.Errorf("manualAgents[%d].slug 无效", i)
+		}
+		if t := strings.TrimSpace(agent.Type); t != "" && t != "CustomEngineCopilot" && t != "DeclarativeCopilot" && t != "CopilotPlugin" {
+			return fmt.Errorf("manualAgents[%d].type 必须为 CustomEngineCopilot、DeclarativeCopilot 或 CopilotPlugin", i)
+		}
+	}
 	// External Work IQ REST (workiq.svc.cloud.microsoft) client ID check is commented out
 	// in favor of native Sydney WebSocket Work IQ (agent=work, scenario=officeweb).
 	// if v.EnableWorkIQ && !workIQClientIDPattern.MatchString(strings.TrimSpace(v.WorkIQClientID)) {
@@ -308,11 +379,38 @@ func (s *settingsStore) toolPlanningModeSource() string {
 	return "default"
 }
 
+func normalizeManualAgents(agents []manualAgentConfig) []manualAgentConfig {
+	if len(agents) == 0 {
+		return nil
+	}
+	out := make([]manualAgentConfig, len(agents))
+	for i, a := range agents {
+		a.GPTID = strings.TrimSpace(a.GPTID)
+		a.Name = strings.TrimSpace(a.Name)
+		a.Description = strings.TrimSpace(a.Description)
+		a.Version = strings.TrimSpace(a.Version)
+		a.Source = strings.TrimSpace(a.Source)
+		if a.Source == "" {
+			a.Source = "MOS3"
+		}
+		a.Type = strings.TrimSpace(a.Type)
+		if a.Type == "" {
+			a.Type = "CustomEngineCopilot"
+		}
+		if strings.TrimSpace(a.Slug) != "" {
+			a.Slug = sanitizeAgentSlug(a.Slug)
+		}
+		out[i] = a
+	}
+	return out
+}
+
 func (s *settingsStore) save(v runtimeSettings) error {
 	v.LogLevel = normalizeLogLevel(v.LogLevel)
 	if e := validateSettings(v, s.upstreamTones()...); e != nil {
 		return e
 	}
+	v.ManualAgents = normalizeManualAgents(v.ManualAgents)
 	b, _ := json.MarshalIndent(v, "", "  ")
 	if e := os.MkdirAll(filepath.Dir(s.path), 0700); e != nil {
 		return e
