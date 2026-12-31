@@ -213,4 +213,56 @@ func TestRouterStreamPromptKeepsAnsweringAllowed(t *testing.T) {
 	if !strings.Contains(p, "answer the request normally") {
 		t.Fatalf("the streaming turn must allow a normal answer: %s", p)
 	}
+	if !strings.Contains(p, "Never claim you cannot access local files") {
+		t.Fatalf("the streaming turn must override cloud-web local-file refusal: %s", p)
+	}
+}
+
+func TestRouterStreamDetectorParsesParallelCallToolAndJSONCalls(t *testing.T) {
+	tools := []map[string]any{
+		{"type": "function", "function": map[string]any{
+			"name": "view",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"path": map[string]any{"type": "string"}},
+				"required":   []any{"path"},
+			},
+		}},
+		{"type": "function", "function": map[string]any{
+			"name": "grep",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"pattern": map[string]any{"type": "string"}},
+				"required":   []any{"pattern"},
+			},
+		}},
+	}
+
+	t.Run("multi-line CALL_TOOL", func(t *testing.T) {
+		d := newRouterStreamToolDetector(tools, "auto")
+		got := feedRouterDetector(t, d, []string{
+			"CALL_TOOL: view({\"path\":\"a.yml\"})\n",
+			"CALL_TOOL: grep({\"pattern\":\"token\"})",
+		})
+		if got != "" {
+			t.Fatalf("expected held tool lines not emitted as prose, got %q", got)
+		}
+		if len(d.Calls()) != 2 {
+			t.Fatalf("expected 2 parallel calls, got %+v", d.Calls())
+		}
+	})
+
+	t.Run("json calls array", func(t *testing.T) {
+		d := newRouterStreamToolDetector(tools, "auto")
+		got := feedRouterDetector(t, d, []string{
+			`{"calls":[{"name":"view","arguments":{"path":"a.yml"}},`,
+			`{"name":"grep","arguments":{"pattern":"token"}}]}`,
+		})
+		if got != "" {
+			t.Fatalf("expected JSON calls not emitted as prose, got %q", got)
+		}
+		if len(d.Calls()) != 2 {
+			t.Fatalf("expected 2 parallel JSON calls, got %+v", d.Calls())
+		}
+	})
 }

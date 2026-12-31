@@ -2292,6 +2292,29 @@ func normalizeLegacyTools(body *oaiReq) {
 	}
 }
 
+func declaredToolNamesSummary(tools []chathub.Tool) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(tools))
+	seen := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		var f struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(t.Function, &f) != nil {
+			continue
+		}
+		name := strings.TrimSpace(f.Name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
+}
+
 func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, tenant string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
 	if len(ledger.Completed) > 0 || len(ledger.Pending) > 0 {
 		answerPrompt += "\n" + ledger.RouterContext()
@@ -2303,12 +2326,17 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 			answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
 		}
 	}
+	inlineRouterStream := !flags.WorkIQ && planningMode == "router" && body.Stream && len(body.Tools) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none"
 	if planningMode == "router" {
 		if flags.WorkIQ {
 			if len(body.Tools) > 0 {
-				answerPrompt += "\nRespond naturally in the user's language without internal routing keywords."
+				if names := declaredToolNamesSummary(body.Tools); names != "" {
+					answerPrompt += "\nAvailable local IDE client tools on follow-up turns: " + names + ". When the user asks whether you can read, search, run commands, or edit local files, answer accurately based on these available tools instead of saying local editing is unavailable. Respond naturally in the user's language without internal routing keywords."
+				} else {
+					answerPrompt += "\nRespond naturally in the user's language without internal routing keywords."
+				}
 			}
-		} else {
+		} else if !inlineRouterStream {
 			answerPrompt += "\nFINAL USER-FACING ANSWER: Answer the user's current request naturally in the language they requested. Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL control text as prose; if a declared tool is needed, use a structured tool call."
 		}
 	}
@@ -2321,7 +2349,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 		req.Tools = body.Tools
 		req.ToolChoice = body.ToolChoice
 	}
-	if mcpServerURL != "" && !(flags.WorkIQ && planningMode == "router" && body.Stream) {
+	if mcpServerURL != "" && !(planningMode == "router" && body.Stream) {
 		req.Tools = body.Tools
 		if req.ToolChoice == nil {
 			req.ToolChoice = body.ToolChoice
@@ -2347,7 +2375,9 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 			mcp.GlobalToolRegistry.MergeToolsForTenant(tenant, mcpTools)
 		}
 	}
-	req.MCPServerURL = mcpServerURL
+	if !inlineRouterStream {
+		req.MCPServerURL = mcpServerURL
+	}
 	return req
 }
 
@@ -2521,9 +2551,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Rebuild a protocol-neutral evidence ledger from actual tool calls/results.
-	// Round limits apply only to the current user turn; full history still informs evidence.
-	ledger := buildAgentLedger(body.Messages)
+	// Round limits apply only to the current user turn; full history still informs
+	// deduplication and compact prior-turn digests without carrying 95KB raw dumps.
 	activeLedger := buildAgentLedger(activeMessages(body.Messages))
+	ledger := buildAgentLedger(body.Messages).withActiveScope(activeLedger)
 	if err := activeLedger.CanContinue(maxToolRounds()); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
@@ -2798,10 +2829,20 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			DeviceOS: localeInfo.DeviceOS, DisableMemory: tempSession,
 		}
 	}
+	workIQRouterTone := tone
+	if workIQEnabled {
+		workIQRouterTone = s.fastWorkIQRouterTone(tone, acc.ID)
+	}
 	routerBoundRequest := func(text string) chathub.Request {
 		r := boundRequest(text)
 		r.DisableCodeInterpreter = true
+		if len(activeLedger.Completed) > 0 {
+			// Follow-up router turns already have local tool outputs; avoid
+			// re-uploading the same turn attachments on every ephemeral round.
+			r.Attachments = nil
+		}
 		if workIQEnabled {
+			r.Tone = workIQRouterTone
 			r.ConversationID = ""
 			r.SessionID = ""
 			r.DisableMemory = true
@@ -2838,7 +2879,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		if bindingResult.ConversationID == "" {
 			return bindingResult, errors.New("tool calls require a durable chat binding")
 		}
-		if strictModelMode() && routeForResult(bindingResult).Verification == "mismatch" {
+		steppedDownWorkIQRouter := fromWorkIQRouter && workIQEnabled && !strings.EqualFold(workIQRouterTone, tone)
+		if !steppedDownWorkIQRouter && strictModelMode() && routeForResult(bindingResult).Verification == "mismatch" {
 			route := routeForResult(bindingResult)
 			return bindingResult, strictModelMismatchError{requested: route.RequestedModel, upstream: route.UpstreamModel}
 		}
@@ -2885,7 +2927,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if planningMode == "router" && body.Stream && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 		if workIQEnabled {
 			routePrompt := modelToolRouterPromptWithWorkIQ(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice, true)
-			log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d tools=%d choice=%s work_iq=true", requestID, len(routePrompt), len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
+			log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d tools=%d choice=%s work_iq=true router_tone=%s", requestID, len(routePrompt), len(toolMaps), normalizedToolChoiceMode(body.ToolChoice), workIQRouterTone)
 			routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(routePrompt))
 			log.Printf("[req-trace] id=%s stage=router_return elapsed_ms=%d err=%t", requestID, time.Since(startedAt).Milliseconds(), routeErr != nil)
 			if routeErr != nil {
@@ -3545,7 +3587,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if fmt.Sprint(body.ToolChoice) == "required" {
-			defs, _ := json.Marshal(toolMaps)
+			defs := compactToolDefsJSON(toolMaps)
 			retryText := `Select at least one required next tool call from FUNCTION_DEFINITIONS. Validate every argument against its schema. Return JSON only as {"calls":[{"name":"function_name","arguments":{}}]}.
 APPLICATION_REQUEST_AND_EVIDENCE:
 ` + prompt + "\n" + ledger.RouterContext() + "\nFUNCTION_DEFINITIONS:\n" + string(defs)

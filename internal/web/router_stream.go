@@ -1,7 +1,6 @@
 package web
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -11,7 +10,7 @@ import (
 // it must not forbid answering: the model answers normally when no tool is
 // needed and emits the router call format when one is.
 func modelToolStreamPrompt(prompt string, tools []map[string]any, choice any) string {
-	defs, _ := json.Marshal(tools)
+	defs := compactToolDefsJSON(tools)
 	mode := normalizedToolChoiceMode(choice)
 	return fmt.Sprintf(`You may call tools while answering the user request below.
 
@@ -23,13 +22,18 @@ User request and evidence:
 %s
 
 Rules (these override the request above):
-- If a tool is needed, your reply must start with exactly: CALL_TOOL: tool_name({"arg1":"value1"})
+- All listed tools above are real, active, and callable right now on the user's local workspace/machine (including reading, searching, running commands, and editing local files)
+- Never claim you cannot access local files or ask the user to upload a ZIP when an available tool can read, inspect, search, or edit those files directly — invoke the tool instead
+- If a single tool is needed, your reply must start directly with: CALL_TOOL: tool_name({"arg1":"value1"})
+- If multiple independent read-only inspections/reads/searches are needed (such as view, read_file, grep, glob, list, tool_search), batch them in ONE reply starting directly with: {"calls":[{"name":"tool1","arguments":{...}},{"name":"tool2","arguments":{...}}]} (up to 8 read-only calls)
+- Keep mutating or shell actions (edit, create, write, delete, powershell, bash) to a single call per turn
+- Do NOT wrap CALL_TOOL or {"calls":[...]} in markdown code fences
 - If no tool is needed, answer the request normally in prose and do not emit CALL_TOOL or any tool JSON
 - Never use or describe the upstream code interpreter or sandbox; select only from the available tools above
 - Only use tools from the available list above
 - Validate all arguments against the tool's schema
 - Do not invent tools that are not in the list
-- When you emit a tool call, emit nothing else: no preamble, no plan, no trailing prose`, defs, mode, prompt)
+- When you emit tool call(s), emit nothing else: no preamble, no plan, no trailing prose`, defs, mode, prompt)
 }
 
 var routerStreamMarkers = []string{"call_tool:", "no_tool_needed"}

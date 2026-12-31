@@ -30,14 +30,22 @@ type meteringSnapshot struct {
 }
 
 type agentLedger struct {
-	Completed           []toolEvidence     `json:"completed"`
-	Pending             []toolEvidence     `json:"pending"`
-	ToolRounds          int                `json:"tool_rounds"`
-	RepeatedCall        bool               `json:"repeated_call"`
-	RepeatedFailure     bool               `json:"repeated_failure"`
-	RepetitionSignature string             `json:"repetition_signature,omitempty"`
-	StuckLoop           bool               `json:"stuck_loop"`
-	Metering            []meteringSnapshot `json:"metering,omitempty"`
+	Completed            []toolEvidence     `json:"completed"`
+	Pending              []toolEvidence     `json:"pending"`
+	ToolRounds           int                `json:"tool_rounds"`
+	RepeatedCall         bool               `json:"repeated_call"`
+	RepeatedFailure      bool               `json:"repeated_failure"`
+	RepetitionSignature  string             `json:"repetition_signature,omitempty"`
+	StuckLoop            bool               `json:"stuck_loop"`
+	Metering             []meteringSnapshot `json:"metering,omitempty"`
+	hasActiveScope       bool
+	activeCompletedCount int
+}
+
+func (l agentLedger) withActiveScope(active agentLedger) agentLedger {
+	l.hasActiveScope = true
+	l.activeCompletedCount = len(active.Completed)
+	return l
 }
 
 var failureSignal = regexp.MustCompile(`(?im)(exit\s*(code|status)?\s*[:=]?\s*[1-9]\d*|^\s*(error|failed|failure)(?:\s|:|$)|\bexplicit\s+error\b|exception|traceback|timed?\s*out|permission denied|not found|refused)`)
@@ -146,13 +154,82 @@ func normalizeFailure(s string) string {
 	}
 	return s
 }
+const (
+	maxRouterContextBytes          = 28 * 1024
+	maxPriorOnlyRouterContextBytes = 6 * 1024
+	routerRecentFullEntries        = 4
+	routerRecentResultLimit        = 3500
+	routerOlderResultLimit         = 400
+	routerTightResultLimit         = 120
+	routerPriorRecentEntries       = 6
+	routerPriorResultLimit         = 200
+)
+
 func (l agentLedger) RouterContext() string {
 	type compact struct {
 		Completed    []toolEvidence `json:"completed"`
 		Pending      []toolEvidence `json:"pending"`
 		RepeatedCall bool           `json:"repeated_call"`
 	}
-	b, _ := json.Marshal(compact{l.Completed, l.Pending, l.RepeatedCall})
+	completed := append([]toolEvidence(nil), l.Completed...)
+	activeStart := 0
+	if l.hasActiveScope {
+		activeStart = len(completed) - l.activeCompletedCount
+		if activeStart < 0 {
+			activeStart = 0
+		}
+		if activeStart > len(completed) {
+			activeStart = len(completed)
+		}
+	}
+	recentActiveStart := len(completed) - routerRecentFullEntries
+	if recentActiveStart < activeStart {
+		recentActiveStart = activeStart
+	}
+	priorRecentStart := activeStart - routerPriorRecentEntries
+	if priorRecentStart < 0 {
+		priorRecentStart = 0
+	}
+	budget := maxRouterContextBytes
+	if l.hasActiveScope && l.activeCompletedCount == 0 {
+		budget = maxPriorOnlyRouterContextBytes
+	}
+	compactWithLimits := func(priorLimit, oldActiveLimit, recentActiveLimit int) []byte {
+		out := make([]toolEvidence, len(completed))
+		copy(out, completed)
+		for i := range out {
+			var limit int
+			switch {
+			case i < activeStart:
+				if i < priorRecentStart {
+					limit = 0
+				} else {
+					limit = priorLimit
+				}
+			case i < recentActiveStart:
+				limit = oldActiveLimit
+			default:
+				limit = recentActiveLimit
+			}
+			if limit <= 0 {
+				out[i].Result = "[omitted older output]"
+			} else if len(out[i].Result) > limit {
+				out[i].Result = compactToolResult(out[i].Result, limit)
+			}
+		}
+		b, _ := json.Marshal(compact{out, l.Pending, l.RepeatedCall})
+		return b
+	}
+	b := compactWithLimits(routerPriorResultLimit, routerOlderResultLimit, routerRecentResultLimit)
+	if len(b) > budget {
+		b = compactWithLimits(routerTightResultLimit, routerTightResultLimit, 2000)
+	}
+	if len(b) > budget {
+		b = compactWithLimits(0, 0, 1200)
+	}
+	if len(b) > budget {
+		b = compactWithLimits(0, 0, 400)
+	}
 	hint := "Use only this compact evidence. A completed call is final evidence; do not issue the same name and arguments again."
 	if l.RepeatedFailure {
 		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."

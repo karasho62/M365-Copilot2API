@@ -56,3 +56,34 @@ func TestBuildAnswerRequestMCPForwardsTools(t *testing.T) {
 		t.Fatalf("MCP URL not set: %q", req.MCPServerURL)
 	}
 }
+
+func TestBuildAnswerRequestInlineRouterStreamOmitsContradictionAndDuplicatePlugins(t *testing.T) {
+	body := answerRequestTestBody()
+	body.Stream = true
+	req := buildAnswerRequest("[user]\nreview folder", "Gpt_62_Sol_Reasoning", body, agentLedger{}, "router", "http://127.0.0.1:4141/v1/mcp/sse", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{WorkIQ: false}, chathubLocale{}, false)
+	if strings.Contains(req.Text, "Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL") {
+		t.Fatalf("inline router stream must not inject contradictory Never-emit-CALL_TOOL instruction: %q", req.Text)
+	}
+	if len(req.Tools) != 0 || req.MCPServerURL != "" {
+		t.Fatalf("inline router stream leaked duplicate native tools or local MCP URL: tools=%d mcp=%q", len(req.Tools), req.MCPServerURL)
+	}
+}
+
+func TestBuildAnswerRequestWorkIQIncludesLocalToolNamesAwareness(t *testing.T) {
+	body := answerRequestTestBody()
+	body.Stream = true
+	body.Tools = append(body.Tools, chathub.Tool{
+		Type:     "function",
+		Function: json.RawMessage(`{"name":"edit","description":"edit file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}`),
+	})
+	req := buildAnswerRequest("[user]\ncan you edit files?", "Gpt_62_Sol_Reasoning", body, agentLedger{}, "router", "http://127.0.0.1:4141/v1/mcp/sse", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{WorkIQ: true}, chathubLocale{}, false)
+	if !strings.Contains(req.Text, "read_file, edit") {
+		t.Fatalf("Work IQ answer missing concise local IDE tool names summary: %q", req.Text)
+	}
+	if strings.Contains(req.Text, `"properties"`) {
+		t.Fatalf("Work IQ answer should not embed raw tool JSON schema: %q", req.Text)
+	}
+	if len(req.Tools) != 0 {
+		t.Fatalf("Work IQ router stream answer should keep req.Tools empty, got %d", len(req.Tools))
+	}
+}

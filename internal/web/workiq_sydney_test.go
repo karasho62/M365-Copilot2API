@@ -609,3 +609,148 @@ func TestVSCodeMultiUserTurnPreservedAcrossWebAndWorkIQStreaming(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkIQFastRouterStepDownRespectsEntitlementAndToggle(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "1")
+
+	t.Run("steps down Gpt_62_Sol_Reasoning router to entitled Gpt_62_Chat while answer stays full reasoning", func(t *testing.T) {
+		s, getCalls := newSydneyWorkIQTestHarness(t, true)
+		cfg := s.settings.get()
+		cfg.ToolPlanningMode = "router"
+		s.settings.v = cfg
+		acc := s.tokens.List()[0]
+		s.settings.mu.Lock()
+		s.settings.selectorLoaded = true
+		s.settings.selector = modelSelectorSnapshot{
+			Accounts: map[string][]selectorModel{
+				acc.ID: {
+					{Tone: "Gpt_62_Sol_Reasoning", Title: "GPT-6.2 Sol"},
+					{Tone: "Gpt_62_Chat", Title: "GPT-6.2"},
+				},
+			},
+			PublicIDs: map[string]string{
+				"Gpt_62_Sol_Reasoning": "gpt-6.2-sol",
+				"Gpt_62_Chat":          "gpt-6.2-chat",
+			},
+		}
+		s.settings.mu.Unlock()
+
+		payload := `{
+			"model": "gpt-6.2-sol-workiq",
+			"stream": true,
+			"metadata": {"copilot_temp_session": true},
+			"tools": [{"type":"function","function":{"name":"edit","description":"edit file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+			"messages": [{"role":"user","content":"Can you edit local files?"}]
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		rr := httptest.NewRecorder()
+		s.openaiChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		calls := getCalls()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls (fast router + full StreamHub answer), got %d: %+v", len(calls), calls)
+		}
+		if calls[0].Tone != "Gpt_62_Chat" {
+			t.Fatalf("router tone = %q, want Gpt_62_Chat", calls[0].Tone)
+		}
+		if calls[1].Tone != "Gpt_62_Sol_Reasoning" {
+			t.Fatalf("StreamHub answer tone = %q, want Gpt_62_Sol_Reasoning", calls[1].Tone)
+		}
+		if !strings.Contains(calls[1].MessageText, "Available local IDE client tools on follow-up turns: edit") {
+			t.Fatalf("StreamHub answer missing edit tool awareness: %q", calls[1].MessageText)
+		}
+	})
+
+	t.Run("keeps original tone when fast sibling is not entitled or env disabled", func(t *testing.T) {
+		s, getCalls := newSydneyWorkIQTestHarness(t, true)
+		cfg := s.settings.get()
+		cfg.ToolPlanningMode = "router"
+		s.settings.v = cfg
+		acc := s.tokens.List()[0]
+		s.settings.mu.Lock()
+		s.settings.selectorLoaded = true
+		s.settings.selector = modelSelectorSnapshot{
+			Accounts: map[string][]selectorModel{
+				acc.ID: {{Tone: "Gpt_62_Sol_Reasoning", Title: "GPT-6.2 Sol"}},
+			},
+			PublicIDs: map[string]string{"Gpt_62_Sol_Reasoning": "gpt-6.2-sol"},
+		}
+		s.settings.mu.Unlock()
+
+		payload := `{
+			"model": "gpt-6.2-sol-workiq",
+			"stream": true,
+			"metadata": {"copilot_temp_session": true},
+			"tools": [{"type":"function","function":{"name":"view","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+			"messages": [{"role":"user","content":"Check emails"}]
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		rr := httptest.NewRecorder()
+		s.openaiChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		calls := getCalls()
+		if len(calls) != 2 || calls[0].Tone != "Gpt_62_Sol_Reasoning" {
+			t.Fatalf("expected unentitled fast sibling to stay on Gpt_62_Sol_Reasoning, got %+v", calls)
+		}
+
+		// Also verify env toggle M365_FAST_WORKIQ_ROUTER=0 disables step-down.
+		t.Setenv("M365_FAST_WORKIQ_ROUTER", "0")
+		if got := s.fastWorkIQRouterTone("Gpt_62_Sol_Reasoning", acc.ID); got != "Gpt_62_Sol_Reasoning" {
+			t.Fatalf("M365_FAST_WORKIQ_ROUTER=0 returned %q, want Gpt_62_Sol_Reasoning", got)
+		}
+	})
+
+	t.Run("new user turn tightly compacts huge prior turn EVIDENCE_LEDGER instead of dumping raw 100KB", func(t *testing.T) {
+		s, getCalls := newSydneyWorkIQTestHarness(t, true)
+		cfg := s.settings.get()
+		cfg.ToolPlanningMode = "router"
+		s.settings.v = cfg
+
+		msgs := []map[string]any{
+			{"role": "system", "content": "Be helpful."},
+			{"role": "user", "content": "Review folder"},
+		}
+		for i := 0; i < 20; i++ {
+			id := "turn1_call_" + string(rune('a'+i))
+			msgs = append(msgs,
+				map[string]any{"role": "assistant", "tool_calls": []map[string]any{{"id": id, "type": "function", "function": map[string]any{"name": "view", "arguments": `{"path":"old.yml"}`}}}},
+				map[string]any{"role": "tool", "tool_call_id": id, "content": "PRIOR_HEAD " + strings.Repeat("verbose raw file line ", 180) + " PRIOR_TAIL"},
+			)
+		}
+		msgs = append(msgs,
+			map[string]any{"role": "assistant", "content": "Turn 1 review complete."},
+			map[string]any{"role": "user", "content": "Can you edit files?"},
+		)
+		payload, _ := json.Marshal(map[string]any{
+			"model":    "gpt-5.6-reasoning",
+			"stream":   true,
+			"metadata": map[string]any{"copilot_temp_session": true},
+			"tools": []map[string]any{{
+				"type":     "function",
+				"function": map[string]any{"name": "edit", "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}}},
+			}},
+			"messages": msgs,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(payload)))
+		rr := httptest.NewRecorder()
+		s.openaiChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		calls := getCalls()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls, got %d", len(calls))
+		}
+		// StreamHub answer prompt should be dramatically smaller than the 80KB+ raw prior tool outputs.
+		if len(calls[1].MessageText) > maxPriorOnlyRouterContextBytes+4096 {
+			t.Fatalf("StreamHub Turn 2 prompt still bloated by prior turn tool outputs: len=%d", len(calls[1].MessageText))
+		}
+		if !strings.Contains(calls[1].MessageText, "Available local IDE client tools on follow-up turns: edit") {
+			t.Fatalf("StreamHub Turn 2 missing edit awareness: %q", calls[1].MessageText)
+		}
+	})
+}

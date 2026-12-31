@@ -82,6 +82,7 @@ type runtimeSettings struct {
 	EnableCodeCanvas                  bool           `json:"enableCodeCanvas"`
 	EnableSydneyReconnect             bool           `json:"enableSydneyReconnect"`
 	EnableWorkIQ                      bool           `json:"enableWorkIQ"`
+	DisableFastWorkIQRouter           bool           `json:"disableFastWorkIQRouter,omitempty"`
 	WorkIQClientID                    string         `json:"workIQClientId"`
 	AutoStart                         bool           `json:"autoStart"`
 }
@@ -131,7 +132,15 @@ func defaultRuntimeSettings() runtimeSettings {
 		EnableCodeCanvas:                  os.Getenv("M365_ENABLE_CODE_CANVAS") == "true",
 		EnableSydneyReconnect:             os.Getenv("M365_ENABLE_SYDNEY_RECONNECT") == "true",
 		EnableWorkIQ:                      os.Getenv("M365_ENABLE_WORK_IQ") == "true",
-		WorkIQClientID:                    os.Getenv("M365_WORKIQ_CLIENT_ID"),
+		DisableFastWorkIQRouter: func() bool {
+			if raw, ok := os.LookupEnv("M365_FAST_WORKIQ_ROUTER"); ok {
+				if v, parsed := parseBoolHeader(raw); parsed {
+					return !v
+				}
+			}
+			return false
+		}(),
+		WorkIQClientID: os.Getenv("M365_WORKIQ_CLIENT_ID"),
 	}
 }
 func settingsPath() string {
@@ -381,6 +390,8 @@ func configuredToolCallLimit(s *settingsStore) int {
 	return s.get().MaxToolCallsPerTurn
 }
 
+const maxParallelReadOnlyToolCalls = 8
+
 // adaptiveToolCallLimit permits parallel calls only when every call is a
 // read-only, independently addressable operation. Any write, execution,
 // mutation, or ambiguous tool is serialized conservatively.
@@ -394,11 +405,19 @@ func adaptiveToolCallLimit(c []detectedToolCall, configured int) int {
 			return 1
 		}
 	}
+	if configured > maxParallelReadOnlyToolCalls {
+		return maxParallelReadOnlyToolCalls
+	}
 	return configured
 }
 
 func toolLooksMutating(name string) bool {
-	for _, word := range []string{"exec", "shell", "command", "write", "edit", "update", "delete", "remove", "move", "rename", "create", "patch", "apply", "install", "run"} {
+	for _, word := range []string{
+		"exec", "shell", "powershell", "bash", "terminal", "cmd", "command",
+		"write", "edit", "update", "delete", "remove", "move", "rename",
+		"create", "patch", "apply", "install", "run", "mkdir", "rm",
+		"commit", "push", "kill", "set_", "put_", "post_",
+	} {
 		if strings.Contains(name, word) {
 			return true
 		}
@@ -407,12 +426,17 @@ func toolLooksMutating(name string) bool {
 }
 
 func toolLooksReadOnly(name string) bool {
-	for _, word := range []string{"read", "list", "search", "find", "get", "fetch", "browser", "lookup", "inspect", "stat", "status", "describe", "info"} {
+	for _, word := range []string{
+		"read", "list", "search", "find", "get", "fetch", "browser",
+		"lookup", "inspect", "stat", "status", "describe", "info",
+		"view", "grep", "glob", "cat", "head", "tail", "tree",
+		"outline", "slice", "diff", "show", "check", "tool_search",
+	} {
 		if strings.Contains(name, word) {
 			return true
 		}
 	}
-	return false
+	return name == "ls"
 }
 
 func limitToolCalls(c []detectedToolCall, n int) []detectedToolCall {

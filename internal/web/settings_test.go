@@ -104,3 +104,22 @@ func TestAdaptiveToolCallLimitAllowsIndependentReadOnlyCalls(t *testing.T) {
 		t.Fatalf("got %d, want 4", got)
 	}
 }
+
+func TestAdaptiveToolCallLimitRecognizesVSCodeReadOnlyToolsAndCapsParallelism(t *testing.T) {
+	readOnly := []detectedToolCall{
+		{Name: "view"},
+		{Name: "grep"},
+		{Name: "glob"},
+		{Name: "tool_search"},
+		{Name: "ls"},
+	}
+	if got := adaptiveToolCallLimit(readOnly, 32); got != maxParallelReadOnlyToolCalls {
+		t.Fatalf("VS Code read-only tools limit = %d, want %d", got, maxParallelReadOnlyToolCalls)
+	}
+	for _, mutating := range []string{"edit", "create", "powershell", "bash"} {
+		mixed := []detectedToolCall{{Name: "view"}, {Name: mutating}}
+		if got := adaptiveToolCallLimit(mixed, 32); got != 1 {
+			t.Fatalf("mixed batch with %q limit = %d, want 1", mutating, got)
+		}
+	}
+}

@@ -47,3 +47,68 @@ func TestParseModelToolDecisionRejectsBadSchema(t *testing.T) {
 		t.Fatalf("calls=%v ok=%v", calls, ok)
 	}
 }
+
+func TestParseModelToolDecisionMultiLineCallToolAndNestedParens(t *testing.T) {
+	tools := []map[string]any{
+		{"type": "function", "function": map[string]any{
+			"name": "view",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"path": map[string]any{"type": "string"}},
+				"required":   []any{"path"},
+			},
+		}},
+		{"type": "function", "function": map[string]any{
+			"name": "powershell",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"command": map[string]any{"type": "string"}},
+				"required":   []any{"command"},
+			},
+		}},
+	}
+	multi := "CALL_TOOL: view({\"path\":\"a.yml\"})\nCALL_TOOL: view({\"path\":\"b.yml\"})\nCALL_TOOL: powershell({\"command\":\"Get-ChildItem (Join-Path $root 'agents')\"})"
+	calls, ok := parseModelToolDecision(multi, tools, "auto")
+	if !ok || len(calls) != 3 {
+		t.Fatalf("expected 3 parsed CALL_TOOL calls, got ok=%v len=%d calls=%+v", ok, len(calls), calls)
+	}
+	if calls[0].Name != "view" || calls[1].Name != "view" || calls[2].Name != "powershell" {
+		t.Fatalf("unexpected call names: %+v", calls)
+	}
+}
+
+func TestCompactToolDefsJSONTrimsProseButKeepsSchema(t *testing.T) {
+	longDesc := strings.Repeat("Detailed usage instructions with long examples. ", 40)
+	longPropDesc := strings.Repeat("Very long parameter documentation. ", 20)
+	tools := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "view",
+			"description": longDesc,
+			"parameters": map[string]any{
+				"type":     "object",
+				"required": []any{"path"},
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": longPropDesc,
+						"enum":        []any{"a", "b"},
+					},
+				},
+			},
+		},
+	}}
+	compacted := string(compactToolDefsJSON(tools))
+	if len(compacted) >= len(longDesc) {
+		t.Fatalf("compactToolDefsJSON did not shrink verbose tool description: compacted_len=%d", len(compacted))
+	}
+	for _, want := range []string{`"name":"view"`, `"required":["path"]`, `"type":"string"`, `"enum":["a","b"]`} {
+		if !strings.Contains(compacted, want) {
+			t.Fatalf("compactToolDefsJSON dropped schema detail %q: %s", want, compacted)
+		}
+	}
+	// Ensure caller map was not mutated.
+	if tools[0]["function"].(map[string]any)["description"] != longDesc {
+		t.Fatal("compactToolDefsJSON mutated caller tool map")
+	}
+}

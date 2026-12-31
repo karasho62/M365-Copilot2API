@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/http"
+	"os"
 	"strings"
 
 	"m365-copilot2api/internal/chathub"
@@ -100,4 +101,63 @@ func (s *Server) featureFlagsWithWorkIQ(workIQ bool) chathub.FeatureFlags {
 	flags := s.featureFlags()
 	flags.WorkIQ = workIQ
 	return flags
+}
+
+func fastWorkIQRouterEnabled(cfg runtimeSettings) bool {
+	if raw, ok := os.LookupEnv("M365_FAST_WORKIQ_ROUTER"); ok {
+		if v, parsed := parseBoolHeader(raw); parsed {
+			return v
+		}
+	}
+	return !cfg.DisableFastWorkIQRouter
+}
+
+// sameFamilyFastRouterCandidates maps heavy reasoning tones to their
+// same-family non-reasoning fast sibling tones for ephemeral Work IQ
+// pre-flight tool routing. Final StreamHub answers still use the full
+// requested tone.
+func sameFamilyFastRouterCandidates(tone string) []string {
+	switch strings.ToLower(strings.TrimSpace(tone)) {
+	case "gpt_62_sol_reasoning", "gpt_62_reasoning", "gpt_62_astra_reasoning":
+		return []string{"Gpt_62_Chat"}
+	case "gpt_6_sol_reasoning", "gpt_6_reasoning", "gpt_6_astra_reasoning", "gpt_61_sol_reasoning":
+		return []string{"Gpt_6_Sol_Chat", "Gpt_62_Chat"}
+	case "gpt_5_6_reasoning", "gpt_5_5_reasoning":
+		return []string{"Gpt_5_5_Chat"}
+	case "gpt_5_4_reasoning":
+		return []string{"Gpt_5_4_Chat"}
+	case "gpt_5_3_reasoning":
+		return []string{"Gpt_5_3_Chat"}
+	case "gpt_5_2_reasoning":
+		return []string{"Gpt_5_2_Chat"}
+	case "claude_sonnet_reasoning", "claude_opus":
+		return []string{"Claude_Sonnet"}
+	case "reasoning":
+		return []string{"Chat"}
+	case "grok_reasoning":
+		return []string{"Grok_Auto"}
+	default:
+		return nil
+	}
+}
+
+// fastWorkIQRouterTone selects an entitled same-family non-reasoning tone for
+// ephemeral Work IQ pre-flight tool routing, falling back to requestedTone
+// whenever disabled, unmapped, or not entitled on the active account.
+func (s *Server) fastWorkIQRouterTone(requestedTone, accountID string) string {
+	cfg := s.runtimeConfig()
+	if !fastWorkIQRouterEnabled(cfg) {
+		return requestedTone
+	}
+	candidates := sameFamilyFastRouterCandidates(requestedTone)
+	if len(candidates) == 0 {
+		return requestedTone
+	}
+	for _, candidate := range candidates {
+		scope := modelToneAccountScope(s, candidate)
+		if scope == nil || (accountID != "" && scope[accountID]) {
+			return candidate
+		}
+	}
+	return requestedTone
 }
