@@ -60,6 +60,25 @@ func currentUserTaskPrompt(messages []oaiMsg, fallback string) string {
 	return prompt
 }
 
+// currentUserTaskPromptOnly returns only the active turn's user messages
+// without re-emitting [system]/[developer] instructions. Used when continuing
+// an already-established server-side M365 conversation that already received
+// the system prompt on Turn 1.
+func currentUserTaskPromptOnly(messages []oaiMsg, fallback string) string {
+	active := activeMessages(messages)
+	current := make([]oaiMsg, 0, len(active))
+	for _, message := range active {
+		if strings.EqualFold(strings.TrimSpace(message.Role), "user") {
+			current = append(current, message)
+		}
+	}
+	prompt, _ := flattenPromptMessages(current, nil)
+	if strings.TrimSpace(prompt) == "" {
+		return fallback
+	}
+	return prompt
+}
+
 func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) (string, []chathub.Attachment) {
 	var systemParts []string
 	var rest []oaiMsg

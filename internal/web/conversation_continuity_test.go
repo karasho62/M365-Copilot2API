@@ -30,6 +30,7 @@ type continuityIdentity struct {
 type continuityFake struct {
 	mu            sync.Mutex
 	identities    []continuityIdentity
+	prompts       []string
 	created       map[string]bool
 	deleteCount   int
 	repairCount   int
@@ -82,6 +83,9 @@ func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			text := request.Arguments[0].Message.Text
+			f.mu.Lock()
+			f.prompts = append(f.prompts, text)
+			f.mu.Unlock()
 			if strings.Contains(text, "Repair this tool routing output") {
 				f.mu.Lock()
 				f.repairCount++
@@ -773,6 +777,136 @@ func TestVSCodeMultiUserTurnToolRoutingPreservesPrimaryQuestion(t *testing.T) {
 	fn, _ := assistant.ToolCalls[0]["function"].(map[string]any)
 	if fn["name"] != "read_file" {
 		t.Fatalf("unexpected tool call %+v", fn)
+	}
+}
+
+func TestVSCodeEmptyAssistantContentReusesSingleSessionAndOmitsSystemOnContinuation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("M365_MASTER_KEY", "vscode-single-session-test-key")
+	t.Setenv("M365_SESSION_CACHE", filepath.Join(dir, "sessions.json"))
+	t.Setenv("M365_CONVERSATION_CACHE", filepath.Join(dir, "conversations.json"))
+	t.Setenv("M365_USER_SESSION_CACHE", filepath.Join(dir, "users.json"))
+	t.Setenv("M365_USAGE_LOG", filepath.Join(dir, "usage.jsonl"))
+
+	fake := newContinuityFake()
+	fake.multiFileMode = true
+	wsServer := httptest.NewTLSServer(http.HandlerFunc(fake.websocketHandler))
+	defer wsServer.Close()
+	dialer := &websocket.Dialer{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, wsServer.Listener.Addr().String())
+		},
+	}
+	client := &chathub.Client{HTTPHeader: make(http.Header), Dialer: dialer}
+	store, err := auth.OpenStore(filepath.Join(dir, "accounts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(auth.TokenSet{
+		AccessToken: "synthetic-token", RefreshToken: "synthetic-refresh",
+		ExpiresAt: time.Now().Add(time.Hour), HomeOID: "vscode-single-account", TenantID: "vscode-single-tenant",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	settings := defaultRuntimeSettings()
+	settings.ToolPlanningMode = "router"
+	s := &Server{
+		tokens: store, accountPool: newAccountHealth(), accountConcurrency: newAccountConcurrency(), chat: client,
+		sessions: openSessionStore(), userSessions: openUserSessionStore(30 * time.Minute),
+		sessionResolver: openSessionResolver(), conversationManager: openConversationManager(),
+		settings: &settingsStore{v: settings}, convCache: newConversationCache(), contextAffinity: newContextAffinity(),
+		usage: &usageLog{Path: filepath.Join(dir, "usage.jsonl"), persist: &persistStore{flush: func() error { return nil }}},
+	}
+	healthPingMu.Lock()
+	healthPingSeen["vscode-single-account"] = time.Now()
+	healthPingMu.Unlock()
+	t.Cleanup(func() {
+		healthPingMu.Lock()
+		delete(healthPingSeen, "vscode-single-account")
+		healthPingMu.Unlock()
+	})
+
+	tools := []map[string]any{{"type": "function", "function": map[string]any{
+		"name": "read_file", "parameters": map[string]any{
+			"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}},
+			"required": []string{"path"}, "additionalProperties": false,
+		},
+	}}}
+	const systemMarker = "VSCODE_HUGE_SYSTEM_PROMPT_MARKER_DO_NOT_RESEND"
+	messages := []map[string]any{
+		{"role": "system", "content": systemMarker},
+		{"role": "user", "content": "<system_reminder><environment_limitations>workspace</environment_limitations></system_reminder>"},
+		{"role": "user", "content": "Read README.md and GLOSSARY.md, then explain both in Traditional Chinese."},
+	}
+
+	var finalAnswer string
+	for round := 0; round < 3; round++ {
+		payload, _ := json.Marshal(map[string]any{
+			"model":       "gpt-5.5-web",
+			"messages":    messages,
+			"tools":       tools,
+			"tool_choice": "auto",
+			"stream":      true,
+		})
+		// Intentionally omit X-M365-Session-Id header to mirror real VS Code Copilot Chat.
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(payload)))
+		r.Header.Set("Authorization", "Bearer vscode-single-key")
+		r.Header.Set("User-Agent", "vscode-copilot-chat")
+		w := httptest.NewRecorder()
+		s.openaiChat(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("round %d status=%d body=%s", round, w.Code, w.Body.String())
+		}
+		assistant, answer := continuityClientResult(t, w, true)
+		if len(assistant.ToolCalls) == 0 {
+			finalAnswer = answer
+			break
+		}
+		// Real VS Code sends assistant.content="" (empty string) rather than null.
+		messages = append(messages, map[string]any{"role": "assistant", "content": "", "tool_calls": assistant.ToolCalls})
+		call := assistant.ToolCalls[0]
+		id, _ := call["id"].(string)
+		fn, _ := call["function"].(map[string]any)
+		args, _ := fn["arguments"].(string)
+		var input struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal([]byte(args), &input); err != nil {
+			t.Fatal(err)
+		}
+		result := map[string]string{
+			"README.md":   "README_RESULT: project overview",
+			"GLOSSARY.md": "GLOSSARY_RESULT: domain terminology",
+		}[input.Path]
+		messages = append(messages, map[string]any{"role": "tool", "tool_call_id": id, "content": result})
+	}
+
+	if !strings.Contains(finalAnswer, "README.md") || !strings.Contains(finalAnswer, "GLOSSARY.md") {
+		t.Fatalf("unexpected final answer: %q", finalAnswer)
+	}
+	fake.mu.Lock()
+	identities := append([]continuityIdentity(nil), fake.identities...)
+	prompts := append([]string(nil), fake.prompts...)
+	fake.mu.Unlock()
+
+	if len(identities) < 3 {
+		t.Fatalf("expected at least 3 upstream requests, got %d", len(identities))
+	}
+	unique := map[continuityIdentity]bool{}
+	for _, id := range identities {
+		unique[id] = true
+	}
+	if len(unique) != 1 {
+		t.Fatalf("VS Code tool rounds created %d distinct M365 sessions instead of reusing 1: %+v", len(unique), identities)
+	}
+	if !strings.Contains(prompts[0], systemMarker) {
+		t.Fatalf("Round 1 must include system prompt marker")
+	}
+	for i := 1; i < len(prompts); i++ {
+		if strings.Contains(prompts[i], systemMarker) {
+			t.Fatalf("Continuation round %d redundantly re-sent [system] prompt", i)
+		}
 	}
 }
 

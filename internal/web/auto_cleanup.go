@@ -13,6 +13,15 @@ import (
 // 命中（会话复用）自动刷新存活时间，长期闲置或超出数量上限的条目
 // 由后台循环回收，防止滥用/测试把云端对话堆满触发封号。
 
+func autoCleanupScope() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("M365_AUTO_CLEANUP_SCOPE"))) {
+	case "all":
+		return "all"
+	default:
+		return "gateway"
+	}
+}
+
 func (s *Server) StartAutoCleanup() {
 	if strings.EqualFold(os.Getenv("M365_AUTO_CLEANUP"), "0") ||
 		strings.EqualFold(os.Getenv("M365_AUTO_CLEANUP"), "false") ||
@@ -28,23 +37,22 @@ func (s *Server) StartAutoCleanup() {
 			interval = time.Duration(n) * time.Minute
 		}
 	}
-	// 闲置 2 小时即为过期（与 sessionResolver 的默认会话 TTL 一致）：
-	// 云端对话生命周期 = 内容缓存条目生命周期，长时间无命中就回收。
-	maxAge := 2 * time.Hour
+	// 默认 24h 闲置后回收，方便回看当天开发对话又避免云端无限堆积。
+	maxAge := 24 * time.Hour
 	if v := os.Getenv("M365_AUTO_CLEANUP_MAX_AGE_HOURS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			maxAge = time.Duration(n) * time.Hour
 		}
 	}
-	// 云端最多保留 5 个对话，超过就删最旧的（用户要求对话总数不超过 5）
-	keepN := 5
+	keepN := 10
 	if v := os.Getenv("M365_AUTO_CLEANUP_KEEP_N"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			keepN = n
 		}
 	}
 
-	log.Printf("[auto-cleanup] enabled interval=%s max_age=%s keep_n=%d", interval, maxAge, keepN)
+	scope := autoCleanupScope()
+	log.Printf("[auto-cleanup] enabled scope=%s interval=%s max_age=%s keep_n=%d", scope, interval, maxAge, keepN)
 	go func() {
 		for {
 			time.Sleep(interval)
@@ -53,12 +61,50 @@ func (s *Server) StartAutoCleanup() {
 	}()
 }
 
+// gatewayManagedConversationSet collects conversation IDs created and tracked
+// by this Gateway so gateway-scoped cleanup never deletes manually created
+// Microsoft 365 Copilot work conversations.
+func (s *Server) gatewayManagedConversationSet() map[string]bool {
+	managed := map[string]bool{}
+	if s == nil {
+		return managed
+	}
+	if s.conversationManager != nil {
+		for _, c := range s.conversationManager.List() {
+			if c.ID != "" {
+				managed[c.ID] = true
+			}
+		}
+	}
+	if s.sessionResolver != nil {
+		for _, sess := range s.sessionResolver.ListSessions() {
+			if sess.ConversationID != "" {
+				managed[sess.ConversationID] = true
+			}
+		}
+	}
+	if s.sessions != nil {
+		for _, c := range s.sessions.list() {
+			if c.ConversationID != "" {
+				managed[c.ConversationID] = true
+			}
+		}
+	}
+	return managed
+}
+
 func (s *Server) autoCleanupOnce(maxAge time.Duration, keepN int) {
 	if m365CloudClient == nil {
 		return
 	}
 	now := time.Now()
-	active := s.activeConversationSet(maxAge)
+	scope := autoCleanupScope()
+	managed := s.gatewayManagedConversationSet()
+	activeWindow := maxAge
+	if activeWindow > 2*time.Hour {
+		activeWindow = 2 * time.Hour
+	}
+	active := s.activeConversationSet(activeWindow)
 
 	type cand struct {
 		id       string
@@ -80,6 +126,10 @@ func (s *Server) autoCleanupOnce(maxAge time.Duration, keepN int) {
 		for _, chat := range chats {
 			convID, _ := chat["conversationId"].(string)
 			if convID == "" {
+				continue
+			}
+			if scope != "all" && !managed[convID] {
+				// Never delete conversations that were not created by this Gateway.
 				continue
 			}
 			if active[convID] {
@@ -108,7 +158,8 @@ func (s *Server) autoCleanupOnce(maxAge time.Duration, keepN int) {
 			deleted++
 			anyDeleted = true
 		}
-		sort.Slice(rest, func(i, j int) bool { return rest[i].createMs < rest[j].createMs })
+		// Keep the newest keepN idle conversations and remove only the oldest excess.
+		sort.Slice(rest, func(i, j int) bool { return rest[i].createMs > rest[j].createMs })
 		for i := keepN; i < len(rest); i++ {
 			c := rest[i]
 			if err := m365CloudClient.DeleteConversation(c.id); err != nil {
@@ -124,7 +175,7 @@ func (s *Server) autoCleanupOnce(maxAge time.Duration, keepN int) {
 		}
 	}
 	if deleted > 0 {
-		log.Printf("[auto-cleanup] removed %d idle conversations", deleted)
+		log.Printf("[auto-cleanup] scope=%s removed %d idle conversations", scope, deleted)
 	}
 }
 

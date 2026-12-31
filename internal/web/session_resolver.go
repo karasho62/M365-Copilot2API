@@ -519,19 +519,16 @@ func messagesEqual(a, b oaiMsg) bool {
 	if ta != tb {
 		return false
 	}
-	if (a.ToolCalls == nil) != (b.ToolCalls == nil) {
+	if len(a.ToolCalls) != len(b.ToolCalls) {
 		return false
 	}
 	for i := range a.ToolCalls {
-		if i >= len(b.ToolCalls) {
-			return false
-		}
 		if toolCallEqual(a.ToolCalls[i], b.ToolCalls[i]) {
 			continue
 		}
 		return false
 	}
-	return len(a.ToolCalls) == len(b.ToolCalls)
+	return true
 }
 
 // toolCallEqual ignores replay-generated IDs and canonicalizes unambiguous JSON

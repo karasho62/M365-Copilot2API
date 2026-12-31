@@ -1,11 +1,14 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -182,5 +185,111 @@ func TestConversationTitleStaysSmall(t *testing.T) {
 	}
 	if got := cm.data["conv-huge"].Title; got != "" && !strings.HasPrefix(got, "prompt-filler") {
 		t.Fatalf("title should still read like the prompt head, got %q", got)
+	}
+}
+
+func TestContentToStringAndParseContentHandleNil(t *testing.T) {
+	if got := contentToString(nil); got != "" {
+		t.Fatalf("contentToString(nil) = %q, want empty string", got)
+	}
+	if txt, atts := parseContent(nil); txt != "" || len(atts) != 0 {
+		t.Fatalf("parseContent(nil) = (%q, %d), want empty", txt, len(atts))
+	}
+	a := oaiMsg{Role: "assistant", Content: nil, ToolCalls: []map[string]any{{"id": "c1", "function": map[string]any{"name": "view", "arguments": `{"path":"a"}`}}}}
+	b := oaiMsg{Role: "assistant", Content: "", ToolCalls: []map[string]any{{"id": "c1", "function": map[string]any{"name": "view", "arguments": `{"path":"a"}`}}}}
+	if !messagesEqual(a, b) {
+		t.Fatal("messagesEqual rejected equivalent assistant tool_calls with nil vs empty content")
+	}
+	c := oaiMsg{Role: "assistant", Content: "done", ToolCalls: nil}
+	d := oaiMsg{Role: "assistant", Content: "done", ToolCalls: []map[string]any{}}
+	if !messagesEqual(c, d) {
+		t.Fatal("messagesEqual rejected equivalent assistant message with nil vs empty ToolCalls slice")
+	}
+}
+
+func TestAutoCleanupGatewayScopeNeverDeletesManualConversations(t *testing.T) {
+	s := newTestServerForAutoCleanup(t)
+	now := time.Now().UTC()
+
+	// Record Gateway-managed conversations with controlled ages.
+	recordAged := func(id string, age time.Duration) {
+		s.conversationManager.Record(id, "acc1", id)
+		s.conversationManager.mu.Lock()
+		rec := s.conversationManager.data[id]
+		rec.CreatedAt = now.Add(-age)
+		rec.LastUsedAt = now.Add(-age)
+		s.conversationManager.data[id] = rec
+		s.conversationManager.mu.Unlock()
+	}
+	recordAged("gw-active", 10*time.Minute)
+	recordAged("gw-stale", 30*time.Hour)
+	recordAged("gw-idle-newest", 3*time.Hour)
+	recordAged("gw-idle-mid1", 4*time.Hour)
+	recordAged("gw-idle-mid2", 6*time.Hour)
+	recordAged("gw-idle-oldest", 10*time.Hour)
+
+	var mu sync.Mutex
+	cloudChats := map[string]int64{
+		"manual-work-old": now.Add(-72 * time.Hour).UnixMilli(),
+		"manual-work-new": now.Add(-5 * time.Hour).UnixMilli(),
+		"gw-active":       now.Add(-10 * time.Minute).UnixMilli(),
+		"gw-stale":        now.Add(-30 * time.Hour).UnixMilli(),
+		"gw-idle-newest":  now.Add(-3 * time.Hour).UnixMilli(),
+		"gw-idle-mid1":    now.Add(-4 * time.Hour).UnixMilli(),
+		"gw-idle-mid2":    now.Add(-6 * time.Hour).UnixMilli(),
+		"gw-idle-oldest":  now.Add(-10 * time.Hour).UnixMilli(),
+	}
+	deleted := map[string]bool{}
+	cloudServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Action         string `json:"action"`
+			ConversationID string `json:"conversationId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Action {
+		case "RefreshNavPane":
+			chats := make([]map[string]any, 0, len(cloudChats))
+			for id, ts := range cloudChats {
+				chats = append(chats, map[string]any{"conversationId": id, "createTimeUtc": float64(ts)})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"store": map[string]any{
+					"conversationPageHistoryList": map[string]any{"chats": chats},
+				},
+			})
+		case "DeleteConversation":
+			deleted[req.ConversationID] = true
+			delete(cloudChats, req.ConversationID)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer cloudServer.Close()
+
+	endpoint, _ := url.Parse(cloudServer.URL)
+	oldClient := m365CloudClient
+	client := NewM365CloudClient("cid", "tid", "rt")
+	client.accessToken = "tok"
+	client.expiresAt = time.Now().Add(time.Hour)
+	client.httpClient = &http.Client{Transport: continuityRoundTripper{endpoint: endpoint}}
+	m365CloudClient = client
+	t.Cleanup(func() { m365CloudClient = oldClient })
+
+	// Default scope is "gateway": keep newest 2 idle Gateway chats within 24h.
+	s.autoCleanupOnce(24*time.Hour, 2)
+
+	for _, mustSurvive := range []string{"manual-work-old", "manual-work-new", "gw-active", "gw-idle-newest", "gw-idle-mid1"} {
+		if deleted[mustSurvive] {
+			t.Errorf("conversation %q must NOT be deleted by gateway-scoped cleanup", mustSurvive)
+		}
+	}
+	for _, mustDelete := range []string{"gw-stale", "gw-idle-mid2", "gw-idle-oldest"} {
+		if !deleted[mustDelete] {
+			t.Errorf("idle/stale gateway conversation %q should have been deleted; deleted=%v", mustDelete, deleted)
+		}
 	}
 }

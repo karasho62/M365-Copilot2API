@@ -46,7 +46,7 @@ type conversationPersist struct {
 }
 
 func openConversationManager() *conversationManager {
-	mode := CleanupAfterResponse
+	mode := CleanupMaxAge
 	if v := os.Getenv("M365_CLEANUP_MODE"); v != "" {
 		mode = ConversationCleanupMode(v)
 	}
@@ -56,7 +56,7 @@ func openConversationManager() *conversationManager {
 			keepN = n
 		}
 	}
-	maxAge := 24 * time.Hour
+	maxAge := 168 * time.Hour
 	if v := os.Getenv("M365_CLEANUP_MAX_AGE_HOURS"); v != "" {
 		if h, err := strconv.Atoi(v); err == nil && h > 0 {
 			maxAge = time.Duration(h) * time.Hour

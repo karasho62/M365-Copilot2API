@@ -2216,6 +2216,8 @@ func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 func contentToString(c any) string {
 	switch v := c.(type) {
+	case nil:
+		return ""
 	case string:
 		return v
 	case []any:
@@ -2809,9 +2811,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	toolCfg := s.settings.get()
 	planningMode := toolCfg.ToolPlanningMode
+	establishedConv := ((conversationBound && resolvedHistoryLen > 0) || convReused) && !(workIQEnabled && resolvedPendingWorkIQCreate)
 	routerTaskPrompt := answerPrompt
+	answerTaskPrompt := answerPrompt
 	if planningMode == "router" {
 		routerTaskPrompt = currentUserTaskPrompt(body.Messages, answerPrompt)
+		if establishedConv {
+			answerTaskPrompt = currentUserTaskPromptOnly(body.Messages, answerPrompt)
+		} else {
+			answerTaskPrompt = routerTaskPrompt
+		}
 	}
 	log.Printf("[req-trace] id=%s stage=planning_selected mode=%s tools=%d choice=%s", requestID, planningMode, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
 
@@ -2978,7 +2987,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Stream {
-		answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		answerReq := buildAnswerRequest(answerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		if !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
@@ -3627,7 +3636,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 	}
-	answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	answerReq := buildAnswerRequest(answerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 	answerReq.DisableWebSearch = disableWebSearch
 	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 	answerPrompt = answerReq.Text

@@ -8,6 +8,9 @@ import (
 )
 
 func parseContent(c any) (string, []chathub.Attachment) {
+	if c == nil {
+		return "", nil
+	}
 	var text strings.Builder
 	var files []chathub.Attachment
 	if s, ok := c.(string); ok {
