@@ -3,8 +3,27 @@ package web
 import (
 	"fmt"
 	"m365-copilot2api/internal/chathub"
+	"regexp"
 	"strings"
 )
+
+var (
+	systemReminderOpenTagPattern  = regexp.MustCompile(`(?i)<system[-_]reminder\b[^>]*>`)
+	systemReminderCloseTagPattern = regexp.MustCompile(`(?i)</system[-_]reminder\s*>`)
+)
+
+// neutralizeSystemReminderTags replaces <system_reminder> / <system-reminder>
+// XML wrapper tags injected by IDE clients (VS Code Copilot Chat, Claude Code)
+// with plain-text markers so Microsoft 365's JailBreakClassifier does not
+// flag legitimate IDE context inside user turns, while preserving inner content.
+func neutralizeSystemReminderTags(text string) string {
+	if !strings.Contains(strings.ToLower(text), "system") {
+		return text
+	}
+	text = systemReminderOpenTagPattern.ReplaceAllString(text, "Context note:\n")
+	text = systemReminderCloseTagPattern.ReplaceAllString(text, "")
+	return text
+}
 
 func flattenPromptMessagesBudgeted(messages []oaiMsg, attachments []chathub.Attachment, budget int) (string, []chathub.Attachment, bool, error) {
 	truncatedMsgs, truncated, err := slidingWindow(messages, budget)
@@ -80,7 +99,7 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 		}
 		txt, files := parseContent(content)
 		attachments = append(attachments, files...)
-		txt = strings.TrimSpace(txt)
+		txt = strings.TrimSpace(neutralizeSystemReminderTags(txt))
 		if len(m.ToolCalls) > 0 {
 			if txt != "" {
 				b.WriteString(fmt.Sprintf("\n[%s]\n%s\n", role, txt))

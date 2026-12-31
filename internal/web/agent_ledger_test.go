@@ -155,6 +155,9 @@ func TestActiveMessagesPreservesContiguousUserTurn(t *testing.T) {
 	if !strings.Contains(prompt, "deferred tools") {
 		t.Fatalf("currentUserTaskPrompt missing trailing reminder: %q", prompt)
 	}
+	if strings.Contains(strings.ToLower(prompt), "<system_reminder>") || strings.Contains(strings.ToLower(prompt), "</system_reminder>") {
+		t.Fatalf("currentUserTaskPrompt leaked raw <system_reminder> tag to upstream: %q", prompt)
+	}
 	_, atts := flattenPromptMessages(active, nil)
 	if len(atts) != 2 {
 		t.Fatalf("expected 2 attachments preserved from activeMessages, got %d", len(atts))
