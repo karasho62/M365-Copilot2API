@@ -48,10 +48,13 @@ type sessionBinding struct {
 	Tenant string `json:"tenant,omitempty"`
 	// ExplicitID is the client-supplied X-M365-Session-Id. It is namespaced per
 	// tenant via byExplicit so two tenants may use the same id without colliding.
-	ExplicitID          string `json:"explicitId,omitempty"`
-	SessionKey          string `json:"sessionKey,omitempty"`
-	WorkIQ              bool   `json:"workIQ,omitempty"`
-	PendingWorkIQCreate bool   `json:"pendingWorkIQCreate,omitempty"`
+	ExplicitID           string            `json:"explicitId,omitempty"`
+	SessionKey           string            `json:"sessionKey,omitempty"`
+	WorkIQ               bool              `json:"workIQ,omitempty"`
+	PendingWorkIQCreate  bool              `json:"pendingWorkIQCreate,omitempty"`
+	AgentID              string            `json:"agentId,omitempty"`
+	SentToolHashes       map[string]string `json:"sentToolHashes,omitempty"`
+	SentCompletedCallIDs []string          `json:"sentCompletedCallIds,omitempty"`
 }
 
 type sessionResolver struct {
@@ -154,16 +157,16 @@ func (sr *sessionResolver) flush() error {
 func (sr *sessionResolver) reindexLocked(s sessionBinding) {
 	sr.sessions[s.SessionID] = s
 	if s.ExplicitID != "" {
-		sr.byExplicit[explicitKey(s.Tenant, s.ExplicitID)] = s.SessionID
+		sr.byExplicit[explicitKeyForScope(s.Tenant, s.AgentID, s.ExplicitID)] = s.SessionID
 	}
 	if s.UserField != "" {
-		sr.byUserField[s.UserField] = s.SessionID
+		sr.byUserField[agentScopeKey(s.AgentID, s.UserField)] = s.SessionID
 	}
 	if s.IPFingerprint != "" {
-		sr.byIPFinger[s.IPFingerprint] = s.SessionID
+		sr.byIPFinger[agentScopeKey(s.AgentID, s.IPFingerprint)] = s.SessionID
 	}
 	if s.ContextFinger != "" {
-		sr.byContext[s.ContextFinger] = s.SessionID
+		sr.byContext[agentScopeKey(s.AgentID, s.ContextFinger)] = s.SessionID
 	}
 }
 
@@ -257,16 +260,19 @@ func contentBytes(c any) int {
 func (sr *sessionResolver) dropLocked(id string, s sessionBinding) {
 	delete(sr.sessions, id)
 	if s.ExplicitID != "" {
-		delete(sr.byExplicit, explicitKey(s.Tenant, s.ExplicitID))
+		delete(sr.byExplicit, explicitKeyForScope(s.Tenant, s.AgentID, s.ExplicitID))
 	}
-	if sr.byUserField[s.UserField] == id {
-		delete(sr.byUserField, s.UserField)
+	uk := agentScopeKey(s.AgentID, s.UserField)
+	if sr.byUserField[uk] == id {
+		delete(sr.byUserField, uk)
 	}
-	if sr.byIPFinger[s.IPFingerprint] == id {
-		delete(sr.byIPFinger, s.IPFingerprint)
+	ik := agentScopeKey(s.AgentID, s.IPFingerprint)
+	if sr.byIPFinger[ik] == id {
+		delete(sr.byIPFinger, ik)
 	}
-	if sr.byContext[s.ContextFinger] == id {
-		delete(sr.byContext, s.ContextFinger)
+	ck := agentScopeKey(s.AgentID, s.ContextFinger)
+	if sr.byContext[ck] == id {
+		delete(sr.byContext, ck)
 	}
 }
 
@@ -309,18 +315,27 @@ func contextFingerprint(messages []oaiMsg) string {
 }
 
 func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult {
+	return sr.ResolveWithScope(r, body, body.workIQ, body.agentID)
+}
+
+func (sr *sessionResolver) ResolveWithWorkIQ(r *http.Request, body *oaiReq, workIQ bool) ResolveResult {
+	return sr.ResolveWithScope(r, body, workIQ, "")
+}
+
+func (sr *sessionResolver) ResolveWithScope(r *http.Request, body *oaiReq, workIQ bool, agentID string) ResolveResult {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	sr.evictLocked()
 
+	agentID = strings.TrimSpace(agentID)
 	tenant := tenantFromRequest(r)
 	explicitID := r.Header.Get("X-M365-Session-Id")
 
 	// 瀹㈡埛绔樉寮忔寚瀹氱殑浼氳瘽 ID 鏄渶楂樹紭鍏堢殑缁帴璇箟锛氫笉鍙備笌浠讳綍韬唤鍒ゅ畾锛?
 	// 鐢辫皟鐢ㄦ柟涓诲姩鍐冲畾瑕佺户缁摢涓簯绔璇濄€?
 	if explicitID != "" {
-		if sessID, ok := sr.byExplicit[explicitKey(tenant, explicitID)]; ok {
-			if sess, ok := sr.sessions[sessID]; ok && sess.Tenant == tenant {
+		if sessID, ok := sr.byExplicit[explicitKeyForScope(tenant, agentID, explicitID)]; ok {
+			if sess, ok := sr.sessions[sessID]; ok && sess.Tenant == tenant && sess.AgentID == agentID {
 				sess.LastUsedAt = time.Now().UTC()
 				sr.sessions[sessID] = sess
 				sr.persist.markDirty()
@@ -344,7 +359,7 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 	// 浜戠瀵硅瘽锛屼絾鍙湪鍚屼竴 IP/UA 鎸囩汗涓嬶紝閬垮厤鐭秷鎭湪涓嶅悓鐢ㄦ埛闂翠簰绔?
 	// HistoryLen 杩斿洖璇ュ墠缂€闀垮害锛屼笂灞傛嵁姝ゅ彧鍙戦€?messages[HistoryLen:] 澧為噺銆?
 	ipFinger := clientIPFingerprint(r)
-	if bestID, n := sr.matchContextLocked(tenant, ipFinger, body.workIQ, body.Messages); bestID != "" {
+	if bestID, n := sr.matchContextLocked(tenant, ipFinger, workIQ, agentID, body.Messages); bestID != "" {
 		sess := sr.sessions[bestID]
 		sess.LastUsedAt = time.Now().UTC()
 		sr.sessions[bestID] = sess
@@ -362,7 +377,7 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 
 	// 寮辩害鏉熷厹搴曪細鍐呭涓嶆瀯鎴愪弗鏍煎墠缂€锛屼絾涓庢煇涓巻鍙查珮搴︾浉浼硷紙濡傚鎴风
 	// 鏈湴鎴柇浜嗗巻鍙诧級锛屼粛澶嶇敤璇ヤ細璇濄€傛鏃跺閲忚竟鐣屾湭鐭ワ紝涓婂眰鍙戦€佸叏閲忋€?
-	suffixID, suffixN := sr.matchSuffixLocked(tenant, ipFinger, body.workIQ, body.Messages)
+	suffixID, suffixN := sr.matchSuffixLocked(tenant, ipFinger, workIQ, agentID, body.Messages)
 	if suffixID != "" {
 		sess := sr.sessions[suffixID]
 		sess.LastUsedAt = time.Now().UTC()
@@ -382,7 +397,7 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 	return ResolveResult{IsNew: true}
 }
 
-func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, workIQ bool, messages []oaiMsg) (string, int) {
+func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, workIQ bool, agentID string, messages []oaiMsg) (string, int) {
 	if len(messages) < 2 {
 		return "", 0
 	}
@@ -404,6 +419,9 @@ func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, workIQ boo
 			continue
 		}
 		if sess.WorkIQ != workIQ {
+			continue
+		}
+		if sess.AgentID != agentID {
 			continue
 		}
 		hist := sess.ContextHistory
@@ -437,7 +455,7 @@ func suffixMatchLen(hist, msgs []oaiMsg) int {
 // matchContextLocked 浠庡叏閮ㄤ細璇濅腑鎵惧埌鍏?contextHistory 涓ユ牸浣滀负娑堟伅鍓嶇紑鐨?
 // 閭ｄ釜浼氳瘽锛涘彧閫夊墠缂€鏈€闀跨殑涓€涓紝閬垮厤鐭墠缂€鍦ㄤ笉鍚屼細璇濋棿浜掓挒銆傝繑鍥?
 // (sessionID, 鍖归厤鍒扮殑娑堟伅鏉℃暟)銆?
-func (sr *sessionResolver) matchContextLocked(tenant, ipFinger string, workIQ bool, messages []oaiMsg) (string, int) {
+func (sr *sessionResolver) matchContextLocked(tenant, ipFinger string, workIQ bool, agentID string, messages []oaiMsg) (string, int) {
 	if len(messages) == 0 {
 		return "", 0
 	}
@@ -458,6 +476,9 @@ func (sr *sessionResolver) matchContextLocked(tenant, ipFinger string, workIQ bo
 			continue
 		}
 		if sess.WorkIQ != workIQ {
+			continue
+		}
+		if sess.AgentID != agentID {
 			continue
 		}
 		n := contextPrefixLen(sess.ContextHistory, messages)
@@ -876,16 +897,28 @@ func (sr *sessionResolver) BindPendingToolCalls(sessionID, conversationID, accou
 }
 
 func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, body *oaiReq, assistantText string, pending []pendingToolCall, r *http.Request) error {
+	tenant := tenantFromRequest(r)
+	explicitID := ""
+	if r != nil {
+		explicitID = r.Header.Get("X-M365-Session-Id")
+	}
+	return sr.bindForTenant(tenant, explicitID, sessionID, conversationID, accountID, body, assistantText, pending, r)
+}
+
+func (sr *sessionResolver) bindForTenant(tenant, explicitID, sessionID, conversationID, accountID string, body *oaiReq, assistantText string, pending []pendingToolCall, r *http.Request) error {
 	sr.mu.Lock()
 	sr.evictLocked()
 
-	tenant := tenantFromRequest(r)
+	agentID := strings.TrimSpace(body.agentID)
 	now := time.Now().UTC()
 	history := cloneMessages(body.Messages)
 	if strings.TrimSpace(assistantText) != "" {
 		history = append(history, oaiMsg{Role: "assistant", Content: assistantText})
 	}
-	explicitID := r.Header.Get("X-M365-Session-Id")
+	ipFinger := ""
+	if r != nil {
+		ipFinger = clientIPFingerprint(r)
+	}
 
 	// Locate an existing binding to update in place, scoped to this tenant:
 	// prefer the tenant-namespaced explicit id, then any binding this tenant
@@ -894,20 +927,20 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 	// and never merges into another tenant's binding.
 	targetKey := ""
 	if explicitID != "" {
-		if k, ok := sr.byExplicit[explicitKey(tenant, explicitID)]; ok {
-			if sess, ok := sr.sessions[k]; ok && sess.Tenant == tenant {
+		if k, ok := sr.byExplicit[explicitKeyForScope(tenant, agentID, explicitID)]; ok {
+			if sess, ok := sr.sessions[k]; ok && sess.Tenant == tenant && sess.AgentID == agentID {
 				targetKey = k
 			}
 		}
 	}
 	if targetKey == "" && body.replaceSessionID != "" {
-		if sess, ok := sr.sessions[body.replaceSessionID]; ok && sess.Tenant == tenant {
+		if sess, ok := sr.sessions[body.replaceSessionID]; ok && sess.Tenant == tenant && sess.AgentID == agentID {
 			targetKey = body.replaceSessionID
 		}
 	}
 	if targetKey == "" && conversationID != "" {
 		for k, sess := range sr.sessions {
-			if sess.Tenant == tenant && sess.ConversationID == conversationID {
+			if sess.Tenant == tenant && sess.AgentID == agentID && sess.ConversationID == conversationID {
 				targetKey = k
 				break
 			}
@@ -927,7 +960,9 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 			if body.SessionKey != "" {
 				sess.SessionKey = body.SessionKey
 			}
-			sess.IPFingerprint = clientIPFingerprint(r)
+			if ipFinger != "" {
+				sess.IPFingerprint = ipFinger
+			}
 			sess.ContextFinger = contextFingerprint(history)
 			sess.ContextHistory = history
 			sr.sessions[targetKey] = sess
@@ -952,12 +987,15 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		if body.SessionKey != "" {
 			sess.SessionKey = body.SessionKey
 		}
-		sess.IPFingerprint = clientIPFingerprint(r)
+		if ipFinger != "" {
+			sess.IPFingerprint = ipFinger
+		}
 		sess.ContextFinger = contextFingerprint(history)
 		sess.ContextHistory = history
 		sess.Tenant = tenant
 		sess.WorkIQ = body.workIQ
 		sess.PendingWorkIQCreate = body.pendingWorkIQCreate
+		sess.AgentID = agentID
 		if explicitID != "" {
 			sess.ExplicitID = explicitID
 		}
@@ -989,7 +1027,7 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		AccountID:           accountID,
 		CreatedAt:           now,
 		LastUsedAt:          now,
-		IPFingerprint:       clientIPFingerprint(r),
+		IPFingerprint:       ipFinger,
 		UserField:           body.User,
 		ContextFinger:       contextFingerprint(history),
 		ContextHistory:      history,
@@ -998,6 +1036,7 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		ExplicitID:          explicitID,
 		WorkIQ:              body.workIQ,
 		PendingWorkIQCreate: body.pendingWorkIQCreate,
+		AgentID:             agentID,
 		SessionKey:          body.SessionKey,
 	}
 	sr.reindexLocked(sess)
@@ -1032,7 +1071,142 @@ func (sr *sessionResolver) flushPendingLocked(rollback func()) error {
 func cloneSessionBinding(sess sessionBinding) sessionBinding {
 	sess.ContextHistory = cloneMessages(sess.ContextHistory)
 	sess.PendingToolCalls = append([]pendingToolCall(nil), sess.PendingToolCalls...)
+	if len(sess.SentToolHashes) > 0 {
+		copied := make(map[string]string, len(sess.SentToolHashes))
+		for k, v := range sess.SentToolHashes {
+			copied[k] = v
+		}
+		sess.SentToolHashes = copied
+	}
+	if len(sess.SentCompletedCallIDs) > 0 {
+		sess.SentCompletedCallIDs = append([]string(nil), sess.SentCompletedCallIDs...)
+	}
 	return sess
+}
+
+func (sr *sessionResolver) UpdateContinuationState(sessionID string, toolHashes map[string]string, completedCallIDs []string) {
+	if sr == nil || sessionID == "" {
+		return
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sess, ok := sr.sessions[sessionID]
+	if !ok {
+		return
+	}
+	changed := false
+	if len(toolHashes) > 0 {
+		if sess.SentToolHashes == nil {
+			sess.SentToolHashes = make(map[string]string, len(toolHashes))
+		}
+		for name, hash := range toolHashes {
+			if name == "" || hash == "" {
+				continue
+			}
+			if sess.SentToolHashes[name] != hash {
+				sess.SentToolHashes[name] = hash
+				changed = true
+			}
+		}
+	}
+	if len(completedCallIDs) > 0 {
+		seen := make(map[string]struct{}, len(sess.SentCompletedCallIDs)+len(completedCallIDs))
+		for _, id := range sess.SentCompletedCallIDs {
+			if id != "" {
+				seen[id] = struct{}{}
+			}
+		}
+		for _, id := range completedCallIDs {
+			if id == "" {
+				continue
+			}
+			if _, exists := seen[id]; !exists {
+				seen[id] = struct{}{}
+				changed = true
+			}
+		}
+		if changed {
+			merged := make([]string, 0, len(seen))
+			for id := range seen {
+				merged = append(merged, id)
+			}
+			sort.Strings(merged)
+			sess.SentCompletedCallIDs = merged
+		}
+	}
+	if changed {
+		sr.sessions[sessionID] = sess
+		sr.persist.markDirty()
+	}
+}
+
+func (sr *sessionResolver) GetContinuationState(sessionID string) (map[string]string, map[string]bool) {
+	if sr == nil || sessionID == "" {
+		return nil, nil
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sess, ok := sr.sessions[sessionID]
+	if !ok {
+		return nil, nil
+	}
+	var hashes map[string]string
+	if len(sess.SentToolHashes) > 0 {
+		hashes = make(map[string]string, len(sess.SentToolHashes))
+		for k, v := range sess.SentToolHashes {
+			hashes[k] = v
+		}
+	}
+	var callIDs map[string]bool
+	if len(sess.SentCompletedCallIDs) > 0 {
+		callIDs = make(map[string]bool, len(sess.SentCompletedCallIDs))
+		for _, id := range sess.SentCompletedCallIDs {
+			if id != "" {
+				callIDs[id] = true
+			}
+		}
+	}
+	return hashes, callIDs
+}
+
+func (sr *sessionResolver) GetExplicitForAgent(tenant, agentID, explicitID string) (sessionBinding, bool) {
+	agentID = strings.TrimSpace(agentID)
+	if explicitID == "" {
+		return sessionBinding{}, false
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.evictLocked()
+	if k, ok := sr.byExplicit[explicitKeyForScope(tenant, agentID, explicitID)]; ok {
+		if sess, ok := sr.sessions[k]; ok && sess.Tenant == tenant && sess.AgentID == agentID {
+			return cloneSessionBinding(sess), true
+		}
+	}
+	return sessionBinding{}, false
+}
+
+func (sr *sessionResolver) DeleteExplicitForAgent(tenant, agentID, explicitID string) bool {
+	agentID = strings.TrimSpace(agentID)
+	if explicitID == "" {
+		return false
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	k, ok := sr.byExplicit[explicitKeyForScope(tenant, agentID, explicitID)]
+	if !ok {
+		return false
+	}
+	sess, ok := sr.sessions[k]
+	if !ok || sess.Tenant != tenant || sess.AgentID != agentID {
+		return false
+	}
+	sr.dropLocked(k, sess)
+	sr.persist.markDirty()
+	return true
+}
+
+func (sr *sessionResolver) BindForAgent(tenant, explicitID, sessionID, conversationID, accountID string, body *oaiReq, assistantText string, r *http.Request) {
+	_ = sr.bindForTenant(tenant, explicitID, sessionID, conversationID, accountID, body, assistantText, nil, r)
 }
 
 func (sr *sessionResolver) rollbackPendingToolCalls(key string, before *sessionBinding, after sessionBinding, reserved []pendingToolCall) {
@@ -1347,6 +1521,22 @@ func cloneMessages(msgs []oaiMsg) []oaiMsg {
 }
 
 func explicitKey(tenant, id string) string { return tenant + "\x00" + id }
+
+func explicitKeyForScope(tenant, agentID, id string) string {
+	agentID = strings.TrimSpace(agentID)
+	if agentID == "" {
+		return explicitKey(tenant, id)
+	}
+	return tenant + "\x00agent:" + agentID + "\x00" + id
+}
+
+func agentScopeKey(agentID, val string) string {
+	agentID = strings.TrimSpace(agentID)
+	if agentID == "" {
+		return val
+	}
+	return "agent:" + agentID + "\x00" + val
+}
 
 // tenantFromRequest derives a stable, non-reversible tenant identifier from the
 // caller's API key so per-caller session state is isolated. Returns "" when no

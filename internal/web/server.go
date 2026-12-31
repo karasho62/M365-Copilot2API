@@ -216,6 +216,7 @@ type Server struct {
 	poolWarmSucceeded    map[string]uint64
 	poolWarmDials        uint64
 	poolWarmSkippedCool  uint64
+	agentMCPSessions     map[string]*agentMCPSession
 }
 
 const maxResponsesPerTenant = 256
@@ -620,6 +621,12 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("/api/usage", s.adminUsage)
 	m.HandleFunc("/api/usage/logs", s.adminUsageLogs)
 	m.HandleFunc("/api/plugins", s.plugins)
+	m.HandleFunc("/v1/agents", s.handleAgentsList)
+	m.HandleFunc("/v1/agents/sync", s.handleAgentsSync)
+	m.HandleFunc("/v1/agents/mcp", s.handleAgentMCPStreamable)
+	m.HandleFunc("/v1/agents/mcp/sse", s.handleAgentMCPSSE)
+	m.HandleFunc("/v1/agents/mcp/message", s.handleAgentMCPMessage)
+	m.HandleFunc("/api/admin/agents", s.handleAdminAgents)
 	m.HandleFunc("/v1/models", s.openaiModels)
 	m.HandleFunc("/v1/chat/completions", s.openaiChat)
 	m.HandleFunc("/v1/responses", s.responses)
@@ -2198,11 +2205,15 @@ type oaiReq struct {
 	workIQ              bool
 	pendingWorkIQCreate bool
 	replaceSessionID    string
+	agentID             string
+	ephemeral           bool
 }
 
 type oaiMetadata struct {
-	CopilotTempSession bool  `json:"copilot_temp_session"`
-	WorkIQ             *bool `json:"work_iq,omitempty"`
+	CopilotTempSession bool   `json:"copilot_temp_session"`
+	WorkIQ             *bool  `json:"work_iq,omitempty"`
+	AgentID            string `json:"agent_id,omitempty"`
+	Ephemeral          bool   `json:"ephemeral,omitempty"`
 }
 
 func (r *oaiReq) shouldSendStreamUsage() bool {
@@ -2318,8 +2329,20 @@ func declaredToolNamesSummary(tools []chathub.Tool) string {
 }
 
 func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, tenant string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
+	req, _, _ := buildAnswerRequestWithDelta(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, tenant, cfg, flags, locale, disableMemory, false, nil)
+	return req
+}
+
+func buildAnswerRequestWithDelta(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, tenant string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool, useDelta bool, sentCallIDs map[string]bool) (chathub.Request, int, int) {
+	callsCached, callsNew := 0, len(ledger.Completed)
 	if len(ledger.Completed) > 0 || len(ledger.Pending) > 0 {
-		answerPrompt += "\n" + ledger.RouterContext()
+		if useDelta && len(sentCallIDs) > 0 {
+			deltaText, cached, fresh := ledger.RouterContextDelta(sentCallIDs)
+			answerPrompt += "\n" + deltaText
+			callsCached, callsNew = cached, fresh
+		} else {
+			answerPrompt += "\n" + ledger.RouterContext()
+		}
 	}
 	if len(ledger.Completed) > 0 {
 		if flags.WorkIQ {
@@ -2380,7 +2403,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 	if !inlineRouterStream && !(planningMode == "router" && body.Stream && webInlineUsesPreFlightRouter(tone)) {
 		req.MCPServerURL = mcpServerURL
 	}
-	return req
+	return req, callsCached, callsNew
 }
 
 func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
@@ -2419,6 +2442,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
 		effort = body.Reasoning.Effort
 	}
+	if targetID, isEphemeral, isAgent := detectAgentTargetFromRequest(r, &body); isAgent {
+		agent, ok := s.resolveAgent(targetID)
+		if !ok {
+			writeOpenAIError(w, http.StatusNotFound, "agent_not_found", fmt.Sprintf("agent %q not found", targetID))
+			return
+		}
+		s.handleOpenAIAgentChat(w, r, &body, agent, isEphemeral, effort, requestID, startedAt)
+		return
+	}
 	// External Work IQ REST interception (workiq.svc.cloud.microsoft) is commented out
 	// in favor of native Sydney WebSocket Work IQ (agent=work, scenario=officeweb).
 	// if s.maybeHandleWorkIQ(w, r, &body, requestID, startedAt) {
@@ -2448,12 +2480,18 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	resolvedHistoryLen := 0
 	resolvedSessionID := ""
 	resolvedPendingWorkIQCreate := false
+	var resolvedSentToolHashes map[string]string
+	var resolvedSentCallIDs map[string]bool
+	var resolvedPriorHistory []oaiMsg
 	if !tempSessionRequested && s.sessionResolver != nil {
 		applyBinding := func(binding sessionBinding) bool {
 			if (body.ConversationID != "" && body.ConversationID != binding.ConversationID) || (body.SessionID != "" && body.SessionID != binding.SessionID) {
 				return false
 			}
 			if body.ConversationID == "" && binding.WorkIQ != workIQEnabled {
+				return false
+			}
+			if binding.AgentID != "" {
 				return false
 			}
 			body.AccountID = firstNonEmpty(body.AccountID, binding.AccountID)
@@ -2464,6 +2502,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			if binding.PendingWorkIQCreate {
 				resolvedPendingWorkIQCreate = true
+			}
+			if len(resolvedPriorHistory) == 0 && len(binding.ContextHistory) > 0 {
+				resolvedPriorHistory = cloneMessages(binding.ContextHistory)
 			}
 			return true
 		}
@@ -2500,6 +2541,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				body.SessionID = resolved.SessionID
 				body.AccountID = firstNonEmpty(body.AccountID, resolved.AccountID)
 				logDebugf("[session-resolver] matched=%s conversation=%s history=%d total=%d pending_workiq_create=%t", resolved.MatchedBy, resolved.ConversationID, resolved.HistoryLen, len(body.Messages), resolved.PendingWorkIQCreate)
+			}
+		}
+		if resolvedSessionID != "" {
+			resolvedSentToolHashes, resolvedSentCallIDs = s.sessionResolver.GetContinuationState(resolvedSessionID)
+			if len(resolvedPriorHistory) == 0 {
+				if b, ok := s.sessionResolver.GetSession(explicitTenant, resolvedSessionID); ok && len(b.ContextHistory) > 0 {
+					resolvedPriorHistory = cloneMessages(b.ContextHistory)
+				}
 			}
 		}
 	}
@@ -2637,6 +2686,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		body.SessionID = ""
 		resolvedSessionID = ""
 		resolvedPendingWorkIQCreate = false
+		resolvedSentToolHashes = nil
+		resolvedSentCallIDs = nil
+		resolvedPriorHistory = nil
 		logDebugf("[temp-session] copilot_temp_session=true, clearing conversation/session for one-shot request")
 	}
 	answerPrompt := prompt
@@ -2679,6 +2731,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		body.AccountID = ""
 		body.ConversationID = ""
 		body.SessionID = ""
+		resolvedSentToolHashes = nil
+		resolvedSentCallIDs = nil
+		resolvedPriorHistory = nil
 		answerPrompt = prompt
 		body.Attachments = fullAttachments
 	}
@@ -2812,11 +2867,24 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	toolCfg := s.settings.get()
 	planningMode := toolCfg.ToolPlanningMode
 	establishedConv := ((conversationBound && resolvedHistoryLen > 0) || convReused) && !(workIQEnabled && resolvedPendingWorkIQCreate)
+	preFlightRouterTone := tone
+	useWebPreFlightRouter := false
+	if workIQEnabled {
+		preFlightRouterTone = s.fastWorkIQRouterTone(tone, acc.ID)
+	} else if webInlineUsesPreFlightRouter(tone) {
+		if fast := s.fastWorkIQRouterTone(tone, acc.ID); !strings.EqualFold(fast, tone) {
+			preFlightRouterTone = fast
+			useWebPreFlightRouter = true
+		}
+	}
+	useContinuationDelta := establishedConv && !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" && len(resolvedSentToolHashes) > 0
 	routerTaskPrompt := answerPrompt
 	answerTaskPrompt := answerPrompt
 	if planningMode == "router" {
 		routerTaskPrompt = currentUserTaskPrompt(body.Messages, answerPrompt)
-		if establishedConv {
+		if establishedConv && !workIQEnabled {
+			answerTaskPrompt = continuationTurnPrompt(body.Messages, len(activeLedger.Completed) > 0, resolvedPriorHistory, answerPrompt)
+		} else if establishedConv {
 			answerTaskPrompt = currentUserTaskPromptOnly(body.Messages, answerPrompt)
 		} else {
 			answerTaskPrompt = routerTaskPrompt
@@ -2836,16 +2904,6 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			FeatureFlags: reqFlags, Locale: localeInfo.Locale, Market: localeInfo.Market,
 			TimeZone: localeInfo.TimeZone, TimeZoneOffset: localeInfo.TimeZoneOffset,
 			DeviceOS: localeInfo.DeviceOS, DisableMemory: tempSession,
-		}
-	}
-	preFlightRouterTone := tone
-	useWebPreFlightRouter := false
-	if workIQEnabled {
-		preFlightRouterTone = s.fastWorkIQRouterTone(tone, acc.ID)
-	} else if webInlineUsesPreFlightRouter(tone) {
-		if fast := s.fastWorkIQRouterTone(tone, acc.ID); !strings.EqualFold(fast, tone) {
-			preFlightRouterTone = fast
-			useWebPreFlightRouter = true
 		}
 	}
 	routerBoundRequest := func(text string) chathub.Request {
@@ -2914,6 +2972,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		bindRes.Text = ""
 		if err := s.bindConversation(acc, &historyBody, r, bindRes, prompt, startedAt, calls); err != nil {
 			return bindingResult, err
+		}
+		if !workIQEnabled && !isPlaceholderWorkIQ {
+			s.recordContinuationState(explicitTenant, bindingResult.SessionID, bindingResult.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
 		}
 		if !isPlaceholderWorkIQ {
 			if body.User != "" {
@@ -2987,20 +3048,40 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Stream {
-		answerReq := buildAnswerRequest(answerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
-		answerReq.DisableWebSearch = disableWebSearch
-		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
-		if !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
-			// This answer turn now doubles as the tool routing round, so it
-			// keeps the router's code-interpreter opt-out and has to carry the
-			// tool definitions itself: upstream only receives req.Tools in
-			// native mode.
-			answerReq.DisableCodeInterpreter = true
-			answerReq.Text = modelToolStreamPrompt(answerReq.Text, toolMaps, body.ToolChoice)
-			logDebugf("[tool-router] id=%s stage=stream_prompt tools=%d choice=%s", requestID, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
+		inlineStreamTools := !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none"
+		buildStreamReq := func(useDelta bool, sentHashes map[string]string, sentCallIDs map[string]bool) (chathub.Request, bool, int, int, int, int) {
+			taskText := answerTaskPrompt
+			reqBody := body
+			if !useDelta && useContinuationDelta {
+				taskText = routerTaskPrompt
+				reqBody.ConversationID = ""
+				reqBody.SessionID = ""
+			}
+			req, cCached, cNew := buildAnswerRequestWithDelta(taskText, tone, reqBody, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession, useDelta, sentCallIDs)
+			req.DisableWebSearch = disableWebSearch
+			req.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
+			deltaUsed := false
+			tCached, tNew := 0, len(toolMaps)
+			if inlineStreamTools {
+				// This answer turn now doubles as the tool routing round, so it
+				// keeps the router's code-interpreter opt-out and has to carry the
+				// tool definitions itself: upstream only receives req.Tools in
+				// native mode.
+				req.DisableCodeInterpreter = true
+				if useDelta && len(sentHashes) > 0 {
+					req.Text, deltaUsed, tCached, tNew = modelToolStreamPromptWithState(req.Text, toolMaps, body.ToolChoice, sentHashes)
+				} else {
+					req.Text = modelToolStreamPrompt(req.Text, toolMaps, body.ToolChoice)
+				}
+			}
+			return req, deltaUsed, tCached, tNew, cCached, cNew
+		}
+		answerReq, usedToolDelta, toolsCached, toolsNew, callsCached, callsNew := buildStreamReq(useContinuationDelta, resolvedSentToolHashes, resolvedSentCallIDs)
+		if inlineStreamTools {
+			logDebugf("[tool-router] id=%s stage=stream_prompt tools=%d choice=%s cont_delta=%t tools_cached=%d tools_new=%d", requestID, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice), usedToolDelta, toolsCached, toolsNew)
 		}
 		answerPrompt = answerReq.Text
-		logDebugf("[req-trace] id=%s stage=answer_start planning=%s prompt_len=%d native_tools=%d declared_tools=%d mcp=%s", requestID, planningMode, len(answerPrompt), len(answerReq.Tools), len(toolMaps), mcpServerURL)
+		logDebugf("[req-trace] id=%s stage=answer_start planning=%s prompt_len=%d native_tools=%d declared_tools=%d mcp=%s cont_delta=%t tools_cached=%d tools_new=%d calls_cached=%d calls_new=%d", requestID, planningMode, len(answerPrompt), len(answerReq.Tools), len(toolMaps), mcpServerURL, usedToolDelta, toolsCached, toolsNew, callsCached, callsNew)
 		id := "chatcmpl-" + uuid.NewString()
 		model := requestedModel
 		flusher, ok := w.(http.Flusher)
@@ -3175,6 +3256,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				attempted = append(attempted, next.ID)
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
+					failoverReq, _, _, _, _, _ = buildStreamReq(false, nil, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3218,6 +3300,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
+					failoverReq, _, _, _, _, _ = buildStreamReq(false, nil, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3521,6 +3604,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
 			}
 			s.bindConversation(acc, &body, r, res, answerPrompt, startedAt)
+			if !workIQEnabled {
+				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+			}
 			if body.SessionKey != "" {
 				s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
 			}
@@ -3636,9 +3722,20 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 	}
-	answerReq := buildAnswerRequest(answerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
-	answerReq.DisableWebSearch = disableWebSearch
-	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
+	buildNonStreamReq := func(useDelta bool, sentCallIDs map[string]bool) chathub.Request {
+		taskText := answerTaskPrompt
+		reqBody := body
+		if !useDelta && useContinuationDelta {
+			taskText = routerTaskPrompt
+			reqBody.ConversationID = ""
+			reqBody.SessionID = ""
+		}
+		req, _, _ := buildAnswerRequestWithDelta(taskText, tone, reqBody, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession, useDelta, sentCallIDs)
+		req.DisableWebSearch = disableWebSearch
+		req.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
+		return req
+	}
+	answerReq := buildNonStreamReq(useContinuationDelta, resolvedSentCallIDs)
 	answerPrompt = answerReq.Text
 	var res chathub.Result
 	// NOTE: streaming is fully handled by the earlier `if body.Stream` branch,
@@ -3750,6 +3847,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				attempted = append(attempted, next.ID)
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
+					failoverReq = buildNonStreamReq(false, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3791,6 +3889,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
+					failoverReq = buildNonStreamReq(false, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3956,6 +4055,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				attempted = append(attempted, next.ID)
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
+					failoverReq = buildNonStreamReq(false, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3995,6 +4095,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
+					failoverReq = buildNonStreamReq(false, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -4058,6 +4159,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
 			}
 			s.bindConversation(acc, &body, r, res, prompt, startedAt)
+			if !workIQEnabled {
+				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+			}
 			s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
 		}
 		return
@@ -4073,6 +4177,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	if res.ConversationID != "" {
 		if !tempSession {
 			s.bindConversation(acc, &body, r, res, prompt, startedAt)
+			if !workIQEnabled {
+				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+			}
 		}
 		if !tempSession {
 			s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
@@ -4414,6 +4521,27 @@ func streamFinalResultFallback(streamedContentLen int, final string) string {
 }
 
 const sessionHeaderName = "X-M365-Session-Id"
+
+func (s *Server) recordContinuationState(tenant, sessionID, conversationID string, toolMaps []map[string]any, ledger agentLedger, saveToolHashes bool) {
+	if s == nil || s.sessionResolver == nil {
+		return
+	}
+	targetSessionID := sessionID
+	if binding, ok := s.sessionResolver.GetConversationForTenant(tenant, conversationID); ok && binding.SessionID != "" {
+		targetSessionID = binding.SessionID
+	} else if targetSessionID == "" {
+		return
+	}
+	var hashes map[string]string
+	if saveToolHashes && len(toolMaps) > 0 {
+		hashes = toolSchemaHashes(toolMaps)
+	}
+	callIDs := completedCallIDs(ledger)
+	if len(hashes) == 0 && len(callIDs) == 0 {
+		return
+	}
+	s.sessionResolver.UpdateContinuationState(targetSessionID, hashes, callIDs)
+}
 
 // bindConversation 在请求完成后登记会话解析器索引与缓存统计，流式与非流式
 // 路径共用。会话为内容键，云端的对话由 auto_cleanup 按 2h 闲置窗口回收，

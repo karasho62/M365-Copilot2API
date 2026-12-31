@@ -473,5 +473,71 @@ func (s *Server) modelCatalog() []map[string]any {
 			}
 		}
 	}
+	if s != nil && s.settings != nil {
+		for _, agent := range s.listResolvedAgents(false) {
+			lowAgentID := strings.ToLower(strings.TrimSpace(agent.ModelID))
+			if lowAgentID == "" || emittedIDs[lowAgentID] {
+				continue
+			}
+			modalities := []string{"text", "image"}
+			outputModalities := []string{"text"}
+			features := []string{"streaming", "vision"}
+			caps := map[string]any{
+				"chat_completions":          true,
+				"responses":                 true,
+				"streaming":                 true,
+				"tools":                     false,
+				"reasoning":                 false,
+				"supports_tools":            false,
+				"tool_calls":                false,
+				"function_calling":          false,
+				"supports_function_calling": false,
+				"supports_vision":           true,
+				"vision":                    true,
+				"modalities":                map[string]any{"input": modalities, "output": outputModalities},
+				"input_modalities":          modalities,
+				"output_modalities":         outputModalities,
+				"supported_features":        features,
+			}
+			meta := map[string]any{
+				"kind":              "agent",
+				"agent_type":        agent.Type,
+				"gpt_id":            agent.GPTID,
+				"source":            agent.Source,
+				"is_owner":          agent.IsOwner,
+				"acquisition_state": agent.AcquisitionState,
+				"schema_name":       agent.SchemaName,
+				"mcp_tool":          agent.MCPToolName,
+			}
+			desc := agent.Description
+			if desc == "" {
+				desc = "Microsoft 365 Agent"
+			}
+			entry := map[string]any{
+				"id":                  agent.ModelID,
+				"slug":                agent.ModelID,
+				"object":              "model",
+				"owned_by":            "microsoft-365-agent",
+				"display_name":        agent.DisplayName,
+				"description":         desc,
+				"visibility":          "list",
+				"supported_in_api":    true,
+				"supported_endpoints": []string{"/chat/completions", "/responses"},
+				"capabilities":        caps,
+				"supports_tools":      false,
+				"tool_calls":          false,
+				"function_calling":    false,
+				"supports_vision":     true,
+				"vision":              true,
+				"modalities":          map[string]any{"input": modalities, "output": outputModalities},
+				"input_modalities":    modalities,
+				"output_modalities":   outputModalities,
+				"supported_features":  features,
+				"m365":                meta,
+			}
+			emittedIDs[lowAgentID] = true
+			out = append(out, entry)
+		}
+	}
 	return out
 }
