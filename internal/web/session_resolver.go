@@ -796,14 +796,22 @@ var (
 // Bindings are revalidated under sr.mu; request-supplied IDs alone never grant access
 // to a binding, but can still serialize retries using that same unowned identifier.
 func (sr *sessionResolver) BeginRequestChat(tenant, explicitID, conversationID, sessionID, sessionKey, user string, bindings ...sessionBinding) (func(), bool) {
+	return sr.BeginRequestChatForAgent(tenant, "", explicitID, conversationID, sessionID, sessionKey, user, bindings...)
+}
+
+// BeginRequestChatForAgent reserves tenant- and agent-scoped aliases atomically so
+// two different agents sharing an explicit X-M365-Session-Id do not serialize on
+// each other's in-flight lock.
+func (sr *sessionResolver) BeginRequestChatForAgent(tenant, agentID, explicitID, conversationID, sessionID, sessionKey, user string, bindings ...sessionBinding) (func(), bool) {
 	if tenant == "" {
 		return func() {}, true
 	}
+	agentID = strings.TrimSpace(agentID)
 	sr.mu.Lock()
 	keys := make(map[string]struct{})
 	add := func(kind, value string) {
 		if value != "" {
-			keys[chatFlightKey(tenant, kind, value)] = struct{}{}
+			keys[chatFlightKey(tenant, agentID, kind, value)] = struct{}{}
 		}
 	}
 	add("explicit", explicitID)
@@ -814,15 +822,15 @@ func (sr *sessionResolver) BeginRequestChat(tenant, explicitID, conversationID, 
 		add("user", user)
 	}
 	if explicitID != "" {
-		if id, ok := sr.byExplicit[explicitKey(tenant, explicitID)]; ok {
-			if sess, ok := sr.sessions[id]; ok && sess.Tenant == tenant {
+		if id, ok := sr.byExplicit[explicitKeyForScope(tenant, agentID, explicitID)]; ok {
+			if sess, ok := sr.sessions[id]; ok && sess.Tenant == tenant && sess.AgentID == agentID {
 				bindings = append(bindings, sess)
 			}
 		}
 	}
 	for _, candidate := range bindings {
 		sess, ok := sr.sessions[candidate.SessionID]
-		if !ok || sess.Tenant != tenant {
+		if !ok || sess.Tenant != tenant || sess.AgentID != agentID {
 			continue
 		}
 		add("session", sess.SessionID)
@@ -866,7 +874,10 @@ func (sr *sessionResolver) BeginRequestChat(tenant, explicitID, conversationID, 
 	}, true
 }
 
-func chatFlightKey(tenant, kind, id string) string {
+func chatFlightKey(tenant, agentID, kind, id string) string {
+	if agentID = strings.TrimSpace(agentID); agentID != "" {
+		return tenant + "\x00agent:" + agentID + "\x00" + kind + ":" + id
+	}
 	return tenant + "\x00" + kind + ":" + id
 }
 
@@ -1084,14 +1095,14 @@ func cloneSessionBinding(sess sessionBinding) sessionBinding {
 	return sess
 }
 
-func (sr *sessionResolver) UpdateContinuationState(sessionID string, toolHashes map[string]string, completedCallIDs []string) {
+func (sr *sessionResolver) UpdateContinuationState(tenant, sessionID string, toolHashes map[string]string, completedCallIDs []string) {
 	if sr == nil || sessionID == "" {
 		return
 	}
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	sess, ok := sr.sessions[sessionID]
-	if !ok {
+	if !ok || sess.Tenant != tenant {
 		return
 	}
 	changed := false
@@ -1140,14 +1151,14 @@ func (sr *sessionResolver) UpdateContinuationState(sessionID string, toolHashes 
 	}
 }
 
-func (sr *sessionResolver) GetContinuationState(sessionID string) (map[string]string, map[string]bool) {
+func (sr *sessionResolver) GetContinuationState(tenant, sessionID string) (map[string]string, map[string]bool) {
 	if sr == nil || sessionID == "" {
 		return nil, nil
 	}
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	sess, ok := sr.sessions[sessionID]
-	if !ok {
+	if !ok || sess.Tenant != tenant {
 		return nil, nil
 	}
 	var hashes map[string]string

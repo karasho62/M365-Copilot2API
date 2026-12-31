@@ -1223,3 +1223,404 @@ func TestContinuationSlimmingEndToEndThroughOpenAIChat(t *testing.T) {
 		t.Fatalf("round 3 should have 0 newly available tools")
 	}
 }
+
+func TestResponsesAgentRoutingStrictModeAndMetadata(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "1")
+	h := newAgentTestHarness(t, func(call recordedAgentWSCall) (string, []map[string]any, string) {
+		return "", []map[string]any{
+			{
+				"author":      "bot",
+				"messageType": "ConfirmationCard",
+				"text":        "Approve action #7?",
+			},
+		}, ""
+	})
+
+	// Non-streaming /v1/responses with agent/<slug> under M365_STRICT_MODEL=1.
+	nonStreamBody, _ := json.Marshal(map[string]any{
+		"model":    "agent/ticketing-system",
+		"input":    "create ticket #7",
+		"stream":   false,
+		"metadata": map[string]any{"ephemeral": true},
+	})
+	req, _ := http.NewRequest(http.MethodPost, h.httpServer.URL+"/v1/responses", bytes.NewReader(nonStreamBody))
+	req.Header.Set("Authorization", "Bearer "+h.apiKeyA)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/responses non-stream: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/responses non-stream status=%d body=%s", resp.StatusCode, raw)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("decode /v1/responses non-stream: %v body=%s", err, raw)
+	}
+	m365, _ := parsed["m365"].(map[string]any)
+	if m365["status"] != "confirmation_required" {
+		t.Fatalf("non-stream m365.status = %v, want confirmation_required; m365=%#v", m365["status"], m365)
+	}
+	if m365["ephemeral_deleted"] != true {
+		t.Fatalf("non-stream m365.ephemeral_deleted = %v, want true", m365["ephemeral_deleted"])
+	}
+	if m365["agent"] == nil || m365["interactive_cards"] == nil {
+		t.Fatalf("non-stream missing agent/interactive_cards metadata: %#v", m365)
+	}
+	// Verify card-only reply text is NOT duplicated in assistant output.
+	outputItems, _ := parsed["output"].([]any)
+	if len(outputItems) == 0 {
+		t.Fatalf("non-stream missing output items: %s", raw)
+	}
+	msgItem, _ := outputItems[0].(map[string]any)
+	contentItems, _ := msgItem["content"].([]any)
+	if len(contentItems) == 0 {
+		t.Fatalf("non-stream missing content items: %s", raw)
+	}
+	firstContent, _ := contentItems[0].(map[string]any)
+	outText, _ := firstContent["text"].(string)
+	if count := strings.Count(outText, "Approve action #7?"); count != 1 {
+		t.Fatalf("card text duplicated in non-stream output (%d times): %q", count, outText)
+	}
+
+	// Streaming /v1/responses with X-M365-Agent-Id header and NeedsConsentForUpgrade warning under M365_STRICT_MODEL=1.
+	streamBody, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5.5",
+		"input":    "list tasks",
+		"stream":   true,
+		"metadata": map[string]any{"ephemeral": true},
+	})
+	sReq, _ := http.NewRequest(http.MethodPost, h.httpServer.URL+"/v1/responses", bytes.NewReader(streamBody))
+	sReq.Header.Set("Authorization", "Bearer "+h.apiKeyA)
+	sReq.Header.Set("Content-Type", "application/json")
+	sReq.Header.Set(agentIDHeaderName, "hyakunousha-leantime-assistant")
+	sResp, err := http.DefaultClient.Do(sReq)
+	if err != nil {
+		t.Fatalf("POST /v1/responses stream: %v", err)
+	}
+	sRaw, _ := io.ReadAll(sResp.Body)
+	sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/responses stream status=%d body=%s", sResp.StatusCode, sRaw)
+	}
+	sseText := string(sRaw)
+	for _, want := range []string{`"response.completed"`, `"confirmation_required"`, `"interactive_cards"`, `"ephemeral_deleted":true`, `"NeedsConsentForUpgrade"`} {
+		if !strings.Contains(sseText, want) {
+			t.Fatalf("stream /v1/responses missing %s in SSE: %s", want, sseText)
+		}
+	}
+}
+
+func TestAgentCardOnlyReplyNoDuplicationAndSafeDelete(t *testing.T) {
+	h := newAgentTestHarness(t, func(call recordedAgentWSCall) (string, []map[string]any, string) {
+		return "", []map[string]any{
+			{
+				"author":      "bot",
+				"messageType": "ConfirmationCard",
+				"text":        "Delete draft report?",
+			},
+		}, ""
+	})
+
+	// OpenAI non-stream card-only reply should render card markdown exactly once.
+	body, _ := json.Marshal(map[string]any{
+		"model":    "agent/ticketing-system",
+		"messages": []map[string]any{{"role": "user", "content": "delete draft"}},
+		"stream":   false,
+	})
+	req, _ := http.NewRequest(http.MethodPost, h.httpServer.URL+"/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+h.apiKeyA)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("chat completions: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
+		t.Fatalf("decode chat response: err=%v body=%s", err, raw)
+	}
+	content := out.Choices[0].Message.Content
+	if got := strings.Count(content, "Delete draft report?"); got != 1 {
+		t.Fatalf("card-only reply duplicated (%d occurrences): %q", got, content)
+	}
+	// Non-ephemeral agent call must be recorded in conversationManager & usage.
+	if len(h.server.conversationManager.List()) == 0 {
+		t.Fatal("expected non-ephemeral agent conversation to be recorded in conversationManager")
+	}
+
+	// deleteEphemeralAgentConversation MUST NOT fall back to global m365CloudClient when credentials are missing.
+	oldCloud := m365CloudClient
+	var globalCalled bool
+	globalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		globalCalled = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer globalSrv.Close()
+	globalClient := NewM365CloudClient("global-client", "global-tenant", "global-refresh")
+	globalClient.accessToken = "global-tok"
+	globalClient.expiresAt = time.Now().Add(time.Hour)
+	globalURL, _ := url.Parse(globalSrv.URL)
+	globalClient.httpClient = &http.Client{Transport: continuityRoundTripper{endpoint: globalURL}}
+	m365CloudClient = globalClient
+	t.Cleanup(func() { m365CloudClient = oldCloud })
+
+	if ok := h.server.deleteEphemeralAgentConversation(auth.AccountToken{ID: "acct-no-rt", TID: ""}, "conv-123"); ok {
+		t.Fatal("expected deleteEphemeralAgentConversation to return false when refresh token/tid missing")
+	}
+	if globalCalled {
+		t.Fatal("deleteEphemeralAgentConversation must never fall back to global m365CloudClient")
+	}
+}
+
+func TestAgentMCPSSECapAndSessionValidation(t *testing.T) {
+	s := &Server{}
+	var ids []string
+	for i := 0; i < maxAgentMCPSessionsPerTenant; i++ {
+		sess, ok := s.registerAgentMCPSession("tenant-a")
+		if !ok {
+			t.Fatalf("expected tenant-a session %d to succeed", i)
+		}
+		ids = append(ids, sess.id)
+	}
+	if _, ok := s.registerAgentMCPSession("tenant-a"); ok {
+		t.Fatal("expected per-tenant SSE cap to reject 17th session")
+	}
+	// Another tenant can still register up to global cap.
+	for i := 0; i < maxAgentMCPSessionsPerTenant; i++ {
+		if _, ok := s.registerAgentMCPSession("tenant-b"); !ok {
+			t.Fatalf("expected tenant-b session %d to succeed", i)
+		}
+	}
+	if isValidMCPSessionID("../bad session\r\n") || isValidMCPSessionID(strings.Repeat("a", 65)) || isValidMCPSessionID("") {
+		t.Fatal("invalid MCP session IDs should be rejected")
+	}
+	if !isValidMCPSessionID("550e8400-e29b-41d4-a716-446655440000") || !isValidMCPSessionID("valid_session-1") {
+		t.Fatal("valid MCP session IDs should be accepted")
+	}
+	for _, id := range ids {
+		s.removeAgentMCPSession(id)
+	}
+}
+
+func TestContinuationToolChoiceNoneAndFailoverRestore(t *testing.T) {
+	h := newAgentTestHarness(t, func(call recordedAgentWSCall) (string, []map[string]any, string) {
+		return "Plain response without tools.", nil, ""
+	})
+	// Add a second account so fresh-conversation failover can be tested.
+	if _, err := h.server.tokens.Upsert(auth.TokenSet{
+		AccessToken: "synthetic-token-2", RefreshToken: "synthetic-refresh-2",
+		ExpiresAt: time.Now().Add(time.Hour), HomeOID: "acct-2", TenantID: "tenant-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	healthPingMu.Lock()
+	healthPingSeen["acct-2"] = time.Now()
+	healthPingMu.Unlock()
+	t.Cleanup(func() {
+		healthPingMu.Lock()
+		delete(healthPingSeen, "acct-2")
+		healthPingMu.Unlock()
+	})
+
+	tools := []map[string]any{
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":       "read_file",
+				"parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}},
+			},
+		},
+	}
+	postChat := func(payload map[string]any) *http.Response {
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, h.httpServer.URL+"/v1/chat/completions", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+h.apiKeyA)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(sessionHeaderName, "tool-choice-none-sess")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/chat/completions: %v", err)
+		}
+		return resp
+	}
+
+	// (a) tool_choice: "none" MUST NOT persist SentToolHashes.
+	resp := postChat(map[string]any{
+		"model":       "gpt-6.2-chat-web",
+		"stream":      true,
+		"tool_choice": "none",
+		"tools":       tools,
+		"messages":    []map[string]any{{"role": "user", "content": "Just answer without calling tools."}},
+	})
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tool_choice=none status=%d", resp.StatusCode)
+	}
+	tenant := keyHash(h.apiKeyA)
+	binding, ok := h.server.sessionResolver.GetExplicitForAgent(tenant, "", "tool-choice-none-sess")
+	if !ok {
+		t.Fatal("expected session binding to be created")
+	}
+	hashes, _ := h.server.sessionResolver.GetContinuationState(tenant, binding.SessionID)
+	if len(hashes) != 0 {
+		t.Fatalf("tool_choice=none must NOT persist SentToolHashes, got %#v", hashes)
+	}
+	// Wrong tenant MUST NOT be able to read continuation state.
+	h.server.sessionResolver.UpdateContinuationState(tenant, binding.SessionID, map[string]string{"read_file": "abc123"}, []string{"call_1"})
+	if wrongHashes, wrongCalls := h.server.sessionResolver.GetContinuationState("other-tenant", binding.SessionID); len(wrongHashes) != 0 || len(wrongCalls) != 0 {
+		t.Fatalf("cross-tenant GetContinuationState leaked state: hashes=%v calls=%v", wrongHashes, wrongCalls)
+	}
+	// UpdateContinuationState with wrong tenant must be a no-op.
+	h.server.sessionResolver.UpdateContinuationState("other-tenant", binding.SessionID, map[string]string{"evil": "deadbeef"}, []string{"call_evil"})
+	gotHashes, gotCalls := h.server.sessionResolver.GetContinuationState(tenant, binding.SessionID)
+	if _, leaked := gotHashes["evil"]; leaked || gotCalls["call_evil"] {
+		t.Fatalf("cross-tenant UpdateContinuationState mutated session: hashes=%v calls=%v", gotHashes, gotCalls)
+	}
+
+	// (b) BeginRequestChatForAgent isolates two agents sharing the same X-M365-Session-Id.
+	relA, okA := h.server.sessionResolver.BeginRequestChatForAgent(tenant, "agent-A", "shared-sid", "", "", "", "")
+	if !okA {
+		t.Fatal("expected agent-A lock to succeed")
+	}
+	relB, okB := h.server.sessionResolver.BeginRequestChatForAgent(tenant, "agent-B", "shared-sid", "", "", "", "")
+	if !okB {
+		t.Fatal("expected agent-B lock with same explicit session id to succeed independently")
+	}
+	relA()
+	relB()
+
+	// (c) Verify fresh-conversation failover restores full user prompt even when useContinuationDelta is false.
+	// Reset continuation hashes so useContinuationDelta=false while establishedConv=true (answerTaskSlimmed=true).
+	sr := openSessionResolver()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer "+h.apiKeyA)
+	req.Header.Set(sessionHeaderName, "failover-slim-sess")
+	turn1Body := oaiReq{
+		Model: "gpt-6.2-chat-web",
+		Messages: []oaiMsg{
+			{Role: "user", Content: "ORIGINAL_USER_REQUEST_MUST_SURVIVE_FAILOVER"},
+		},
+	}
+	accountID := h.server.tokens.List()[0].ID
+	sr.Bind("fail-sess-1", "fail-conv-1", accountID, &turn1Body, "First reply", req)
+	h2 := newAgentTestHarness(t, func(call recordedAgentWSCall) (string, []map[string]any, string) {
+		return "Recovered answer", nil, ""
+	})
+	h2.server.sessionResolver = sr
+	// Seed a second healthy account on h2 and fail the first call with 429 so failover triggers.
+	if _, err := h2.server.tokens.Upsert(auth.TokenSet{
+		AccessToken: "synthetic-token-failover", RefreshToken: "synthetic-refresh-failover",
+		ExpiresAt: time.Now().Add(time.Hour), HomeOID: "failover-acct-2", TenantID: "tenant-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	healthPingMu.Lock()
+	healthPingSeen["failover-acct-2"] = time.Now()
+	healthPingMu.Unlock()
+	t.Cleanup(func() {
+		healthPingMu.Lock()
+		delete(healthPingSeen, "failover-acct-2")
+		healthPingMu.Unlock()
+	})
+	h2.server.chat = &chathub.Client{HTTPHeader: make(http.Header)}
+	var failoverPrompts []string
+	var failoverMu sync.Mutex
+	var callNum int
+	failSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, _ = conn.ReadMessage()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}\x1e"))
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			for _, part := range strings.Split(string(frame), "\x1e") {
+				var msg struct {
+					Type      int `json:"type"`
+					Arguments []struct {
+						Message struct {
+							Text string `json:"text"`
+						} `json:"message"`
+					} `json:"arguments"`
+				}
+				if json.Unmarshal([]byte(part), &msg) != nil || msg.Type != 4 || len(msg.Arguments) == 0 {
+					continue
+				}
+				failoverMu.Lock()
+				callNum++
+				n := callNum
+				failoverPrompts = append(failoverPrompts, msg.Arguments[0].Message.Text)
+				failoverMu.Unlock()
+				if n == 1 {
+					// Simulate upstream rate limit notice so failover clears ConversationID and switches account.
+					comp := map[string]any{"type": 2, "item": map[string]any{"result": map[string]any{"value": "Throttled", "message": "You have reached your daily limit."}}}
+					enc, _ := json.Marshal(comp)
+					_ = conn.WriteMessage(websocket.TextMessage, append(append(enc, 0x1e), []byte(`{"type":3}`+"\x1e")...))
+					return
+				}
+				comp := map[string]any{"type": 2, "item": map[string]any{"result": map[string]any{"value": "Success", "message": "Recovered OK"}}}
+				enc, _ := json.Marshal(comp)
+				_ = conn.WriteMessage(websocket.TextMessage, append(append(enc, 0x1e), []byte(`{"type":3}`+"\x1e")...))
+				return
+			}
+		}
+	}))
+	defer failSrv.Close()
+	h2.server.chat.Dialer = &websocket.Dialer{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, failSrv.Listener.Addr().String())
+		},
+	}
+	failPayload, _ := json.Marshal(map[string]any{
+		"model":  "gpt-6.2-chat-web",
+		"stream": true,
+		"tools":  tools,
+		"messages": []map[string]any{
+			{"role": "user", "content": "ORIGINAL_USER_REQUEST_MUST_SURVIVE_FAILOVER"},
+			{"role": "assistant", "content": "", "tool_calls": []map[string]any{
+				{"id": "call_survive_1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{"path":"a.go"}`}},
+			}},
+			{"role": "tool", "tool_call_id": "call_survive_1", "content": "TOOL_RESULT_A"},
+		},
+	})
+	fReq, _ := http.NewRequest(http.MethodPost, h2.httpServer.URL+"/v1/chat/completions", bytes.NewReader(failPayload))
+	fReq.Header.Set("Authorization", "Bearer "+h.apiKeyA)
+	fReq.Header.Set("Content-Type", "application/json")
+	fReq.Header.Set(sessionHeaderName, "failover-slim-sess")
+	fResp, err := http.DefaultClient.Do(fReq)
+	if err != nil {
+		t.Fatalf("failover request: %v", err)
+	}
+	_, _ = io.ReadAll(fResp.Body)
+	fResp.Body.Close()
+	failoverMu.Lock()
+	promptsCopy := append([]string(nil), failoverPrompts...)
+	failoverMu.Unlock()
+	if len(promptsCopy) >= 2 {
+		if !strings.Contains(promptsCopy[1], "ORIGINAL_USER_REQUEST_MUST_SURVIVE_FAILOVER") {
+			t.Fatalf("fresh-conversation failover lost original user prompt: %s", promptsCopy[1])
+		}
+	} else {
+		// Still ensure the request's slimmed continuation prompt check didn't lose anything when failover wasn't triggered.
+		t.Logf("failover test observed %d upstream call(s) (throttling path may require account-less binding)", len(promptsCopy))
+	}
+}

@@ -536,6 +536,27 @@ func (s *settingsStore) syncModelSelectors(ctx context.Context, accounts []auth.
 	return result, nil
 }
 
+func resolveM365ClientID(account auth.AccountToken) string {
+	clientID := strings.TrimSpace(account.ClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(os.Getenv("M365_CLIENT_ID"))
+	}
+	if clientID == "" {
+		clientID = auth.DefaultClientID
+	}
+	return clientID
+}
+
+func (s *Server) newAccountM365CloudClient(account auth.AccountToken) *M365CloudClient {
+	clientID := resolveM365ClientID(account)
+	return NewM365CloudClientWithRefresh(clientID, account.TID, account.RefreshToken, func(oldToken, newToken string) error {
+		if s != nil && s.tokens != nil {
+			return s.tokens.UpdateRefreshToken(account.ID, newToken, oldToken)
+		}
+		return nil
+	})
+}
+
 func (s *Server) syncModelSelectors(ctx context.Context) (modelSyncResult, error) {
 	if s == nil || s.tokens == nil || s.settings == nil {
 		return modelSyncResult{}, errors.New("model selector sync is not initialized")
@@ -551,16 +572,7 @@ func (s *Server) syncModelSelectors(ctx context.Context) (modelSyncResult, error
 			}
 			return nil, errors.New("account needs Microsoft 365 authorization")
 		}
-		clientID := strings.TrimSpace(account.ClientID)
-		if clientID == "" {
-			clientID = strings.TrimSpace(os.Getenv("M365_CLIENT_ID"))
-		}
-		if clientID == "" {
-			clientID = auth.DefaultClientID
-		}
-		client := NewM365CloudClientWithRefresh(clientID, account.TID, account.RefreshToken, func(oldToken, newToken string) error {
-			return s.tokens.UpdateRefreshToken(account.ID, newToken, oldToken)
-		})
+		client := s.newAccountM365CloudClient(account)
 		snapshot, err := client.fetchNavPaneSnapshotContext(fetchCtx)
 		if err != nil {
 			if discoveryEnabled {

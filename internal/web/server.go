@@ -2544,7 +2544,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if resolvedSessionID != "" {
-			resolvedSentToolHashes, resolvedSentCallIDs = s.sessionResolver.GetContinuationState(resolvedSessionID)
+			resolvedSentToolHashes, resolvedSentCallIDs = s.sessionResolver.GetContinuationState(explicitTenant, resolvedSessionID)
 			if len(resolvedPriorHistory) == 0 {
 				if b, ok := s.sessionResolver.GetSession(explicitTenant, resolvedSessionID); ok && len(b.ContextHistory) > 0 {
 					resolvedPriorHistory = cloneMessages(b.ContextHistory)
@@ -2613,7 +2613,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !tempSessionRequested && s.sessionResolver != nil {
-		release, ok := s.sessionResolver.BeginRequestChat(explicitTenant, explicitChatID, body.ConversationID, body.SessionID, body.SessionKey, body.User, bindings...)
+		release, ok := s.sessionResolver.BeginRequestChatForAgent(explicitTenant, body.agentID, explicitChatID, body.ConversationID, body.SessionID, body.SessionKey, body.User, bindings...)
 		if !ok {
 			writeOpenAIError(w, http.StatusConflict, "chat_request_in_progress", "another request for this chat is still in progress")
 			return
@@ -2880,10 +2880,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	useContinuationDelta := establishedConv && !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" && len(resolvedSentToolHashes) > 0
 	routerTaskPrompt := answerPrompt
 	answerTaskPrompt := answerPrompt
+	answerTaskSlimmed := false
 	if planningMode == "router" {
 		routerTaskPrompt = currentUserTaskPrompt(body.Messages, answerPrompt)
-		if establishedConv && !workIQEnabled {
+		if establishedConv && !workIQEnabled && !useWebPreFlightRouter {
 			answerTaskPrompt = continuationTurnPrompt(body.Messages, len(activeLedger.Completed) > 0, resolvedPriorHistory, answerPrompt)
+			answerTaskSlimmed = true
 		} else if establishedConv {
 			answerTaskPrompt = currentUserTaskPromptOnly(body.Messages, answerPrompt)
 		} else {
@@ -2974,7 +2976,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			return bindingResult, err
 		}
 		if !workIQEnabled && !isPlaceholderWorkIQ {
-			s.recordContinuationState(explicitTenant, bindingResult.SessionID, bindingResult.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+			emitTools := planningMode == "router" && !useWebPreFlightRouter && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none"
+			if fromWorkIQRouter && useWebPreFlightRouter {
+				emitTools = false
+			}
+			emitLedger := len(ledger.Completed) > 0 || len(ledger.Pending) > 0
+			s.recordContinuationState(explicitTenant, bindingResult.SessionID, bindingResult.ConversationID, toolMaps, ledger, emitTools, emitLedger)
 		}
 		if !isPlaceholderWorkIQ {
 			if body.User != "" {
@@ -3049,10 +3056,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Stream {
 		inlineStreamTools := !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none"
-		buildStreamReq := func(useDelta bool, sentHashes map[string]string, sentCallIDs map[string]bool) (chathub.Request, bool, int, int, int, int) {
+		buildStreamReq := func(useDelta, freshFailover bool, sentHashes map[string]string, sentCallIDs map[string]bool) (chathub.Request, bool, int, int, int, int) {
 			taskText := answerTaskPrompt
 			reqBody := body
-			if !useDelta && useContinuationDelta {
+			if freshFailover && (useContinuationDelta || answerTaskSlimmed) {
 				taskText = routerTaskPrompt
 				reqBody.ConversationID = ""
 				reqBody.SessionID = ""
@@ -3076,7 +3083,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			return req, deltaUsed, tCached, tNew, cCached, cNew
 		}
-		answerReq, usedToolDelta, toolsCached, toolsNew, callsCached, callsNew := buildStreamReq(useContinuationDelta, resolvedSentToolHashes, resolvedSentCallIDs)
+		answerReq, usedToolDelta, toolsCached, toolsNew, callsCached, callsNew := buildStreamReq(useContinuationDelta, false, resolvedSentToolHashes, resolvedSentCallIDs)
 		if inlineStreamTools {
 			logDebugf("[tool-router] id=%s stage=stream_prompt tools=%d choice=%s cont_delta=%t tools_cached=%d tools_new=%d", requestID, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice), usedToolDelta, toolsCached, toolsNew)
 		}
@@ -3256,7 +3263,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				attempted = append(attempted, next.ID)
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
-					failoverReq, _, _, _, _, _ = buildStreamReq(false, nil, nil)
+					failoverReq, _, _, _, _, _ = buildStreamReq(false, true, nil, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3300,7 +3307,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
-					failoverReq, _, _, _, _, _ = buildStreamReq(false, nil, nil)
+					failoverReq, _, _, _, _, _ = buildStreamReq(false, true, nil, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3605,7 +3612,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			s.bindConversation(acc, &body, r, res, answerPrompt, startedAt)
 			if !workIQEnabled {
-				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+				emitLedger := len(ledger.Completed) > 0 || len(ledger.Pending) > 0
+				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, inlineStreamTools, emitLedger)
 			}
 			if body.SessionKey != "" {
 				s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
@@ -3616,7 +3624,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	// Ask the upstream model to select and validate the next tool. The gateway
 	// remains tool-agnostic; it only validates and serializes the decision.
-	if planningMode == "router" && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
+	nonStreamRouterExecuted := false
+	if planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 		routePrompt := modelToolRouterPromptWithWorkIQ(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice, workIQEnabled)
 		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(routePrompt))
 		if routeErr != nil {
@@ -3651,6 +3660,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		if !workIQEnabled {
 			rememberBinding(routeRes)
+			if !useWebPreFlightRouter {
+				nonStreamRouterExecuted = true
+			}
 		}
 		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
 		log.Printf("[tool-router] id=%s parsed=%t calls=%d raw=%q", requestID, parsed, len(calls), compactToolResult(routeRes.Text, 400))
@@ -3722,10 +3734,10 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 	}
-	buildNonStreamReq := func(useDelta bool, sentCallIDs map[string]bool) chathub.Request {
+	buildNonStreamReq := func(useDelta, freshFailover bool, sentCallIDs map[string]bool) chathub.Request {
 		taskText := answerTaskPrompt
 		reqBody := body
-		if !useDelta && useContinuationDelta {
+		if freshFailover && (useContinuationDelta || answerTaskSlimmed) {
 			taskText = routerTaskPrompt
 			reqBody.ConversationID = ""
 			reqBody.SessionID = ""
@@ -3735,7 +3747,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		req.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		return req
 	}
-	answerReq := buildNonStreamReq(useContinuationDelta, resolvedSentCallIDs)
+	answerReq := buildNonStreamReq(useContinuationDelta, false, resolvedSentCallIDs)
 	answerPrompt = answerReq.Text
 	var res chathub.Result
 	// NOTE: streaming is fully handled by the earlier `if body.Stream` branch,
@@ -3847,7 +3859,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				attempted = append(attempted, next.ID)
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
-					failoverReq = buildNonStreamReq(false, nil)
+					failoverReq = buildNonStreamReq(false, true, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -3860,6 +3872,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					res = res2
 					acc = next
 					err = nil
+					if failoverReq.ConversationID == "" {
+						nonStreamRouterExecuted = false
+					}
 					break
 				}
 				if isThrottledForFailover(err2) {
@@ -3889,7 +3904,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
-					failoverReq = buildNonStreamReq(false, nil)
+					failoverReq = buildNonStreamReq(false, true, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -4055,7 +4070,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				attempted = append(attempted, next.ID)
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
-					failoverReq = buildNonStreamReq(false, nil)
+					failoverReq = buildNonStreamReq(false, true, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -4067,6 +4082,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					res = res2
 					acc = next
 					err = nil
+					if failoverReq.ConversationID == "" {
+						nonStreamRouterExecuted = false
+					}
 					break
 				}
 				if isThrottledForFailover(err2) {
@@ -4095,7 +4113,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
-					failoverReq = buildNonStreamReq(false, nil)
+					failoverReq = buildNonStreamReq(false, true, nil)
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
@@ -4111,6 +4129,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					res = res2
 					acc = next
 					err = nil
+					if failoverReq.ConversationID == "" {
+						nonStreamRouterExecuted = false
+					}
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
 					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
@@ -4160,7 +4181,8 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			}
 			s.bindConversation(acc, &body, r, res, prompt, startedAt)
 			if !workIQEnabled {
-				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+				emitLedger := len(ledger.Completed) > 0 || len(ledger.Pending) > 0
+				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, false, emitLedger)
 			}
 			s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
 		}
@@ -4178,7 +4200,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		if !tempSession {
 			s.bindConversation(acc, &body, r, res, prompt, startedAt)
 			if !workIQEnabled {
-				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, planningMode == "router" && !useWebPreFlightRouter)
+				emitTools := nonStreamRouterExecuted && !useWebPreFlightRouter && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none"
+				emitLedger := len(ledger.Completed) > 0 || len(ledger.Pending) > 0
+				s.recordContinuationState(explicitTenant, res.SessionID, res.ConversationID, toolMaps, ledger, emitTools, emitLedger)
 			}
 		}
 		if !tempSession {
@@ -4522,7 +4546,7 @@ func streamFinalResultFallback(streamedContentLen int, final string) string {
 
 const sessionHeaderName = "X-M365-Session-Id"
 
-func (s *Server) recordContinuationState(tenant, sessionID, conversationID string, toolMaps []map[string]any, ledger agentLedger, saveToolHashes bool) {
+func (s *Server) recordContinuationState(tenant, sessionID, conversationID string, toolMaps []map[string]any, ledger agentLedger, saveToolHashes, saveCallIDs bool) {
 	if s == nil || s.sessionResolver == nil {
 		return
 	}
@@ -4536,11 +4560,14 @@ func (s *Server) recordContinuationState(tenant, sessionID, conversationID strin
 	if saveToolHashes && len(toolMaps) > 0 {
 		hashes = toolSchemaHashes(toolMaps)
 	}
-	callIDs := completedCallIDs(ledger)
+	var callIDs []string
+	if saveCallIDs {
+		callIDs = completedCallIDs(ledger)
+	}
 	if len(hashes) == 0 && len(callIDs) == 0 {
 		return
 	}
-	s.sessionResolver.UpdateContinuationState(targetSessionID, hashes, callIDs)
+	s.sessionResolver.UpdateContinuationState(tenant, targetSessionID, hashes, callIDs)
 }
 
 // bindConversation 在请求完成后登记会话解析器索引与缓存统计，流式与非流式

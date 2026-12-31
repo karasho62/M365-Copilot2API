@@ -565,3 +565,106 @@ func TestPlainTextMirrorAdaptiveCardNotDuplicated(t *testing.T) {
 		t.Fatalf("expected adaptive_card extraction for action button card, got ok=%v card=%#v", ok, card)
 	}
 }
+
+func TestCardSanitizationAndAuthURLSecurity(t *testing.T) {
+	fakeJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123_-xyz"
+	msg := map[string]any{
+		"author":          "bot",
+		"messageType":     "TriggerPluginAuth",
+		"text":            "Sign in with " + fakeJWT + " at https://auth.example.com/start?access_token=topsecret&code=12345&state=ok&client_secret=shh&sig=deadbeef&api_key=k1&key=k2",
+		"oauthToken":      "drop-me-1",
+		"pluginToken":     "drop-me-2",
+		"sasToken":        "drop-me-3",
+		"bearerToken":     "drop-me-4",
+		"x-ms-token":      "drop-me-5",
+		"csrfToken":       "drop-me-6",
+		"x-ms-sig":        "drop-me-7",
+		"sessionKey":      "drop-me-8",
+		"vaultRef":        "drop-me-9",
+		"api-key":         "drop-me-10",
+		"customAssertion": "drop-me-11",
+		"designNote":      "keep-me-design",
+		"assignedTo":      "keep-me-assigned",
+		"nested": []map[string]any{
+			{
+				"label":      "typed-slice",
+				"oauthToken": "drop-typed-slice",
+				"note":       "token=" + fakeJWT,
+			},
+		},
+		"authUrl": "javascript:alert(1)",
+		"adaptiveCards": []any{
+			map[string]any{
+				"type": "AdaptiveCard",
+				"body": []any{
+					map[string]any{"type": "TextBlock", "text": "Continue auth"},
+				},
+				"actions": []any{
+					map[string]any{"type": "Action.OpenUrl", "title": "Bad", "url": "data:text/html,<script>alert(1)</script>"},
+					map[string]any{"type": "Action.OpenUrl", "title": "Good", "url": "https://login.example.com/oauth?code=secretcode&tenant=acme&sig=xyz"},
+				},
+			},
+		},
+	}
+
+	card, ok := extractInteractiveCard(msg)
+	if !ok {
+		t.Fatal("expected TriggerPluginAuth card to be extracted")
+	}
+
+	// Compound sensitive keys must be stripped (including inside typed slices).
+	for _, forbidden := range []string{
+		"oauthToken", "pluginToken", "sasToken", "bearerToken", "x-ms-token",
+		"csrfToken", "x-ms-sig", "sessionKey", "vaultRef", "api-key", "customAssertion",
+	} {
+		if _, exists := card.Raw[forbidden]; exists {
+			t.Fatalf("sensitive key %q leaked into card.Raw", forbidden)
+		}
+	}
+	// Innocent words containing "sig" substring must remain preserved.
+	if card.Raw["designNote"] != "keep-me-design" || card.Raw["assignedTo"] != "keep-me-assigned" {
+		t.Fatalf("innocent keys were unexpectedly stripped: %#v", card.Raw)
+	}
+	nested, ok := card.Raw["nested"].([]any)
+	if !ok || len(nested) != 1 {
+		t.Fatalf("expected sanitized typed slice, got %#v", card.Raw["nested"])
+	}
+	nestedMap, _ := nested[0].(map[string]any)
+	if _, exists := nestedMap["oauthToken"]; exists {
+		t.Fatalf("oauthToken leaked inside []map[string]any: %#v", nestedMap)
+	}
+	if note, _ := nestedMap["note"].(string); strings.Contains(note, "eyJ") {
+		t.Fatalf("JWT leaked inside nested slice note: %q", note)
+	}
+
+	// JWT and sensitive query params must be redacted from string fields.
+	if strings.Contains(card.BodyText, "eyJ") {
+		t.Fatalf("JWT leaked in BodyText: %q", card.BodyText)
+	}
+	if rawText, _ := card.Raw["text"].(string); strings.Contains(rawText, "eyJ") || strings.Contains(rawText, "topsecret") || strings.Contains(rawText, "shh") || strings.Contains(rawText, "deadbeef") {
+		t.Fatalf("secrets leaked in card.Raw[text]: %q", rawText)
+	}
+
+	// javascript: and data: must be rejected; safe https URL must be selected and redacted.
+	if !strings.HasPrefix(card.AuthURL, "https://login.example.com/oauth?") {
+		t.Fatalf("expected safe https AuthURL, got %q", card.AuthURL)
+	}
+	if strings.Contains(card.AuthURL, "secretcode") || strings.Contains(card.AuthURL, "xyz") {
+		t.Fatalf("sensitive query params leaked in AuthURL: %q", card.AuthURL)
+	}
+	if !strings.Contains(card.AuthURL, "tenant=acme") {
+		t.Fatalf("non-sensitive query param missing in AuthURL: %q", card.AuthURL)
+	}
+
+	// Deterministic sorted map traversal in extractCardAuthURL.
+	nestedURLs := map[string]any{
+		"z_link": map[string]any{"url": "https://z.example.com/auth"},
+		"a_link": map[string]any{"url": "https://a.example.com/auth"},
+		"m_link": map[string]any{"url": "https://m.example.com/auth"},
+	}
+	for i := 0; i < 20; i++ {
+		if got := extractCardAuthURL(nestedURLs); got != "https://a.example.com/auth" {
+			t.Fatalf("iteration %d: extractCardAuthURL = %q, want deterministic https://a.example.com/auth", i, got)
+		}
+	}
+}

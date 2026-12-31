@@ -455,6 +455,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	}
 	if workIQMetadata != nil {
 		copyWorkIQResponseMetadata(m365, workIQMetadata)
+		copyAgentResponseMetadata(m365, workIQMetadata)
 	}
 	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": m365}
 	if err := emit("response.completed", map[string]any{"type": "response.completed", "response": resp}); err != nil {
@@ -516,7 +517,13 @@ func (s *Server) responsesWithChatHandler(w http.ResponseWriter, r *http.Request
 		writeResponsesError(w, 400, "invalid_request_error", "bad json")
 		return
 	}
-	if strictModelMode() && !knownConfiguredModel(body.Model, s.modelMappings()) {
+	isKnownAgent := false
+	if targetID, _, isAgent := detectAgentTargetFromRequest(r, &oaiReq{Model: body.Model, Metadata: body.Metadata}); isAgent {
+		if _, ok := s.resolveAgent(targetID); ok {
+			isKnownAgent = true
+		}
+	}
+	if !isKnownAgent && strictModelMode() && !knownConfiguredModel(body.Model, s.modelMappings()) {
 		if _, _, err := s.requestModelRoute(body.Model, ""); err != nil {
 			if errors.Is(err, errModelAccountUnavailable) {
 				writeResponsesError(w, http.StatusServiceUnavailable, "model_account_unavailable", err.Error())

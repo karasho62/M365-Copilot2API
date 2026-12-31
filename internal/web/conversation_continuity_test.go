@@ -31,6 +31,7 @@ type continuityFake struct {
 	mu            sync.Mutex
 	identities    []continuityIdentity
 	prompts       []string
+	history       map[string][]string
 	created       map[string]bool
 	deleteCount   int
 	repairCount   int
@@ -40,7 +41,11 @@ type continuityFake struct {
 }
 
 func newContinuityFake() *continuityFake {
-	return &continuityFake{created: map[string]bool{}, deleteSeen: make(chan string, 32)}
+	return &continuityFake{
+		history:    map[string][]string{},
+		created:    map[string]bool{},
+		deleteSeen: make(chan string, 32),
+	}
 }
 
 func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request) {
@@ -85,13 +90,18 @@ func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request
 			text := request.Arguments[0].Message.Text
 			f.mu.Lock()
 			f.prompts = append(f.prompts, text)
+			if f.history == nil {
+				f.history = map[string][]string{}
+			}
+			f.history[identity.conversationID] = append(f.history[identity.conversationID], text)
+			fullContext := strings.Join(f.history[identity.conversationID], "\n---\n")
 			f.mu.Unlock()
 			if strings.Contains(text, "Repair this tool routing output") {
 				f.mu.Lock()
 				f.repairCount++
 				f.mu.Unlock()
 			}
-			reply := f.reply(text)
+			reply := f.reply(text, fullContext)
 			if reply == "NO_TOOL_NEEDED" {
 				f.mu.Lock()
 				f.noToolCount++
@@ -110,23 +120,26 @@ func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func (f *continuityFake) reply(prompt string) string {
+func (f *continuityFake) reply(prompt, fullContext string) string {
 	if f.multiFileMode {
-		isRouterTurn := (strings.Contains(prompt, "You are a tool selection assistant") || strings.Contains(prompt, "You may call tools while answering the user request below.")) && !strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker")
+		isRouterTurn := (strings.Contains(prompt, "You are a tool selection assistant") ||
+			strings.Contains(prompt, "You may call tools while answering the user request below.") ||
+			strings.Contains(prompt, "Continue with the tools in this conversation.")) &&
+			!strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker")
 		if isRouterTurn {
 			switch {
-			case !strings.Contains(strings.ToLower(prompt), "read readme.md and glossary.md"):
+			case !strings.Contains(strings.ToLower(fullContext), "read readme.md and glossary.md"):
 				return "NO_TOOL_NEEDED"
-			case !strings.Contains(prompt, "README_RESULT"):
+			case !strings.Contains(fullContext, "README_RESULT"):
 				return `CALL_TOOL: read_file({"path":"README.md"})`
-			case !strings.Contains(prompt, "GLOSSARY_RESULT"):
+			case !strings.Contains(fullContext, "GLOSSARY_RESULT"):
 				return `CALL_TOOL: read_file({"path":"GLOSSARY.md"})`
 			default:
 				return "NO_TOOL_NEEDED"
 			}
 		}
-		if strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker") && strings.Contains(prompt, "README_RESULT") && strings.Contains(prompt, "GLOSSARY_RESULT") {
-			if strings.Contains(prompt, "中文回答我") {
+		if strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker") && strings.Contains(fullContext, "README_RESULT") && strings.Contains(fullContext, "GLOSSARY_RESULT") {
+			if strings.Contains(prompt, "中文回答我") || strings.Contains(fullContext, "中文回答我") {
 				return "抱歉，我會用中文回答：README.md介紹專案；GLOSSARY.md定義領域術語。"
 			}
 			return "README.md介紹專案；GLOSSARY.md定義領域術語。"
@@ -134,22 +147,24 @@ func (f *continuityFake) reply(prompt string) string {
 		if strings.Contains(prompt, "中文回答我") {
 			return "NO_TOOL_NEEDED"
 		}
-		if strings.Contains(strings.ToLower(prompt), "read readme.md and glossary.md") && strings.Contains(prompt, "README_RESULT") && strings.Contains(prompt, "GLOSSARY_RESULT") {
+		if strings.Contains(strings.ToLower(fullContext), "read readme.md and glossary.md") && strings.Contains(fullContext, "README_RESULT") && strings.Contains(fullContext, "GLOSSARY_RESULT") {
 			return "NO_TOOL_NEEDED"
 		}
 		return "MISSING ORIGINAL REQUEST OR TOOL RESULT"
 	}
-	return continuityReply(prompt)
+	return continuityReply(prompt, fullContext)
 }
 
-func continuityReply(prompt string) string {
+func continuityReply(prompt, fullContext string) string {
 	if strings.Contains(prompt, "temporary tool call regression") {
 		return `CALL_TOOL: update_order({"order_id":"SO-17","memo":"temporary"})`
 	}
 	if strings.Contains(prompt, "Repair this tool routing output") {
 		return `{"calls":[{"name":"get_order","arguments":{"order_id":"SO-17"}}]}`
 	}
-	isInlineStream := strings.Contains(prompt, "You may call tools while answering the user request below.") && !strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker")
+	isInlineStream := (strings.Contains(prompt, "You may call tools while answering the user request below.") ||
+		strings.Contains(prompt, "Continue with the tools in this conversation.")) &&
+		!strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker")
 	if strings.Contains(prompt, "You are a tool selection assistant") || isInlineStream {
 		switch {
 		case strings.Contains(prompt, "Force initial router repair") && !isInlineStream:
@@ -166,7 +181,7 @@ func continuityReply(prompt string) string {
 			return `CALL_TOOL: get_order({"order_id":"SO-17"})`
 		}
 	}
-	if strings.Contains(prompt, "memo") && strings.Contains(prompt, "urgent") {
+	if strings.Contains(fullContext, "memo") && strings.Contains(fullContext, "urgent") {
 		return "The memo field was changed to urgent."
 	}
 	return "I cannot identify the changed field from the available results."

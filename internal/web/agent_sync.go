@@ -532,16 +532,7 @@ func (s *Server) syncAgents(ctx context.Context) (agentSyncResult, error) {
 			}
 			continue
 		}
-		clientID := strings.TrimSpace(account.ClientID)
-		if clientID == "" {
-			clientID = strings.TrimSpace(os.Getenv("M365_CLIENT_ID"))
-		}
-		if clientID == "" {
-			clientID = auth.DefaultClientID
-		}
-		client := NewM365CloudClientWithRefresh(clientID, account.TID, account.RefreshToken, func(oldToken, newToken string) error {
-			return s.tokens.UpdateRefreshToken(account.ID, newToken, oldToken)
-		})
+		client := s.newAccountM365CloudClient(account)
 		fetchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		snapshot, err := client.fetchNavPaneSnapshotContext(fetchCtx)
 		cancel()

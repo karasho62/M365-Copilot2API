@@ -27,6 +27,7 @@ type responsesRouterIdentity struct {
 type responsesRouterFake struct {
 	mu          sync.Mutex
 	identities  []responsesRouterIdentity
+	history     map[string][]string
 	created     map[string]bool
 	routerCalls int
 }
@@ -69,8 +70,14 @@ func (f *responsesRouterFake) websocketHandler(w http.ResponseWriter, r *http.Re
 				continue
 			}
 			text := request.Arguments[0].Message.Text
+			f.mu.Lock()
+			if f.history == nil {
+				f.history = map[string][]string{}
+			}
+			f.history[identity.conversationID] = append(f.history[identity.conversationID], text)
+			f.mu.Unlock()
 			reply := "Final answer: all three tool results were continued."
-			if (strings.Contains(text, "You are a tool selection assistant") || strings.Contains(text, "You may call tools while answering the user request below.")) && !strings.Contains(strings.ToLower(text), "the previous response was the internal routing marker") {
+			if (strings.Contains(text, "You are a tool selection assistant") || strings.Contains(text, "You may call tools while answering the user request below.") || strings.Contains(text, "Continue with the tools in this conversation.")) && !strings.Contains(strings.ToLower(text), "the previous response was the internal routing marker") {
 				f.mu.Lock()
 				f.routerCalls++
 				round := f.routerCalls

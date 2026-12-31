@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,13 +20,15 @@ import (
 )
 
 const (
-	agentIDHeaderName   = "X-M365-Agent-Id"
-	ephemeralHeaderName = "X-M365-Ephemeral"
-	mcpSessionHeader    = "Mcp-Session-Id"
-	mcpProtocolLatest   = "2025-03-26"
-	mcpProtocolLegacy   = "2024-11-05"
-	agentMCPServerName  = "m365-copilot2api-agents"
-	agentMCPServerVer   = "1.0.0"
+	agentIDHeaderName            = "X-M365-Agent-Id"
+	ephemeralHeaderName          = "X-M365-Ephemeral"
+	mcpSessionHeader             = "Mcp-Session-Id"
+	mcpProtocolLatest            = "2025-03-26"
+	mcpProtocolLegacy            = "2024-11-05"
+	agentMCPServerName           = "m365-copilot2api-agents"
+	agentMCPServerVer            = "1.0.0"
+	maxAgentMCPSessionsGlobal    = 64
+	maxAgentMCPSessionsPerTenant = 16
 )
 
 // agentCloudClientFactory creates an account-scoped M365CloudClient for
@@ -194,28 +195,78 @@ func formatInteractiveCardsMarkdown(cards []chathub.InteractiveCard) string {
 	return strings.Join(parts, "\n\n")
 }
 
+func mergeAgentReplyWithCards(resText string, cards []chathub.InteractiveCard) string {
+	cardMD := formatInteractiveCardsMarkdown(cards)
+	if cardMD == "" {
+		return resText
+	}
+	trimmed := strings.TrimSpace(resText)
+	if trimmed == "" || trimmed == strings.TrimSpace(chathub.SummarizeInteractiveCards(cards)) {
+		return cardMD
+	}
+	if strings.Contains(resText, cardMD) {
+		return resText
+	}
+	return strings.TrimRight(resText, "\n") + "\n\n" + cardMD
+}
+
+func (s *Server) recordAgentSessionAndUsage(r *http.Request, acc auth.AccountToken, agent resolvedAgent, endpoint string, stream, ephemeral bool, conversationID, prompt, reply string, startedAt time.Time) {
+	if s == nil {
+		return
+	}
+	if !ephemeral && conversationID != "" && s.conversationManager != nil {
+		s.conversationManager.Record(conversationID, acc.ID, prompt)
+		if s.conversationManager.ShouldCleanup() {
+			if cleaned := s.conversationManager.Cleanup(); len(cleaned) > 0 {
+				log.Printf("[conversation-manager] auto-cleaned %d conversations", len(cleaned))
+			}
+		}
+	}
+	if s.usage != nil {
+		apiKey := ""
+		if r != nil {
+			apiKey = extractAPIKey(r)
+		}
+		var durMs int64
+		if !startedAt.IsZero() {
+			durMs = time.Since(startedAt).Milliseconds()
+		}
+		s.usage.record(UsageRecord{
+			Time:              time.Now(),
+			APIKeyPrefix:      apiKey,
+			AccountEmail:      acc.Email,
+			Model:             firstNonEmpty(agent.ModelID, "agent/"+agent.Slug),
+			ModelVerification: "agent",
+			UpstreamTone:      defaultAgentTone(agent, ""),
+			UpstreamModel:     agent.GPTID,
+			Endpoint:          endpoint,
+			Stream:            stream,
+			InputTokens:       EstimateTokens(prompt),
+			OutputTokens:      EstimateTokens(reply),
+			DurationMs:        durMs,
+			Status:            http.StatusOK,
+		})
+	}
+}
+
 func (s *Server) deleteEphemeralAgentConversation(acc auth.AccountToken, conversationID string) bool {
 	if conversationID == "" {
 		return false
 	}
-	var client *M365CloudClient
-	if acc.RefreshToken != "" && acc.TID != "" && agentCloudClientFactory != nil {
-		clientID := strings.TrimSpace(acc.ClientID)
-		if clientID == "" {
-			clientID = strings.TrimSpace(os.Getenv("M365_CLIENT_ID"))
-		}
-		if clientID == "" {
-			clientID = auth.DefaultClientID
-		}
-		client = agentCloudClientFactory(clientID, acc.TID, acc.RefreshToken, func(oldToken, newToken string) error {
-			if s != nil && s.tokens != nil {
-				return s.tokens.UpdateRefreshToken(acc.ID, newToken, oldToken)
-			}
-			return nil
-		})
-	} else if m365CloudClient != nil {
-		client = m365CloudClient
+	if acc.RefreshToken == "" || acc.TID == "" {
+		log.Printf("[agent-mcp] ephemeral delete skipped conv=%s account=%s: missing refresh token or tenant id", conversationID, acc.ID)
+		return false
 	}
+	if agentCloudClientFactory == nil {
+		return false
+	}
+	clientID := resolveM365ClientID(acc)
+	client := agentCloudClientFactory(clientID, acc.TID, acc.RefreshToken, func(oldToken, newToken string) error {
+		if s != nil && s.tokens != nil {
+			return s.tokens.UpdateRefreshToken(acc.ID, newToken, oldToken)
+		}
+		return nil
+	})
 	if client == nil {
 		return false
 	}
@@ -227,6 +278,7 @@ func (s *Server) deleteEphemeralAgentConversation(acc auth.AccountToken, convers
 }
 
 func (s *Server) invokeM365Agent(ctx context.Context, r *http.Request, tenant string, agent resolvedAgent, message, sessionKey string, reset, ephemeral bool, toneOverride string, streamDelta func(string) error) (agentInvokeResult, error) {
+	startedAt := time.Now()
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return agentInvokeResult{}, errors.New("message is required")
@@ -336,6 +388,7 @@ func (s *Server) invokeM365Agent(ctx context.Context, r *http.Request, tenant st
 		}
 		s.sessionResolver.BindForAgent(tenant, explicitID, res.SessionID, res.ConversationID, acc.ID, &historyBody, res.Text, r)
 	}
+	s.recordAgentSessionAndUsage(r, acc, agent, "/v1/agents/mcp", streamDelta != nil, ephemeral, res.ConversationID, message, res.Text, startedAt)
 
 	out := agentInvokeResult{
 		Status:             status,
@@ -714,11 +767,11 @@ func (s *Server) handleAgentMCPStreamable(w http.ResponseWriter, r *http.Request
 	}
 	if req.Method == "initialize" {
 		sid := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
-		if sid == "" {
+		if !isValidMCPSessionID(sid) {
 			sid = uuid.NewString()
 		}
 		w.Header().Set(mcpSessionHeader, sid)
-	} else if sid := strings.TrimSpace(r.Header.Get(mcpSessionHeader)); sid != "" {
+	} else if sid := strings.TrimSpace(r.Header.Get(mcpSessionHeader)); isValidMCPSessionID(sid) {
 		w.Header().Set(mcpSessionHeader, sid)
 	}
 	resp, isNotification := s.handleAgentMCPJSONRPC(r, tenantFromRequest(r), req)
@@ -729,7 +782,19 @@ func (s *Server) handleAgentMCPStreamable(w http.ResponseWriter, r *http.Request
 	jsonOut(w, resp)
 }
 
-func (s *Server) registerAgentMCPSession(tenant string) *agentMCPSession {
+func isValidMCPSessionID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) registerAgentMCPSession(tenant string) (*agentMCPSession, bool) {
 	sess := &agentMCPSession{
 		id:     uuid.NewString(),
 		tenant: tenant,
@@ -739,9 +804,23 @@ func (s *Server) registerAgentMCPSession(tenant string) *agentMCPSession {
 	if s.agentMCPSessions == nil {
 		s.agentMCPSessions = make(map[string]*agentMCPSession)
 	}
+	if len(s.agentMCPSessions) >= maxAgentMCPSessionsGlobal {
+		s.mu.Unlock()
+		return nil, false
+	}
+	tenantCount := 0
+	for _, existing := range s.agentMCPSessions {
+		if existing.tenant == tenant {
+			tenantCount++
+		}
+	}
+	if tenantCount >= maxAgentMCPSessionsPerTenant {
+		s.mu.Unlock()
+		return nil, false
+	}
 	s.agentMCPSessions[sess.id] = sess
 	s.mu.Unlock()
-	return sess
+	return sess, true
 }
 
 func (s *Server) removeAgentMCPSession(id string) {
@@ -768,7 +847,11 @@ func (s *Server) handleAgentMCPSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant := tenantFromRequest(r)
-	sess := s.registerAgentMCPSession(tenant)
+	sess, ok := s.registerAgentMCPSession(tenant)
+	if !ok {
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "too many open MCP SSE sessions")
+		return
+	}
 	defer s.removeAgentMCPSession(sess.id)
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -1155,46 +1238,42 @@ func (s *Server) handleOpenAIAgentChat(w http.ResponseWriter, r *http.Request, b
 			_ = sw.data("[DONE]")
 			return
 		}
-		if streamed.Len() == 0 && strings.TrimSpace(res.Text) != "" {
-			_ = writeDelta(res.Text)
+		finalReply := mergeAgentReplyWithCards(res.Text, res.InteractiveCards)
+		extraText := ""
+		if streamed.Len() == 0 {
+			extraText = finalReply
+		} else if cardMD := formatInteractiveCardsMarkdown(res.InteractiveCards); cardMD != "" && !strings.Contains(streamed.String(), cardMD) {
+			if !strings.HasSuffix(streamed.String(), "\n") {
+				extraText = "\n\n" + cardMD
+			} else {
+				extraText = cardMD
+			}
 		}
-		if cardMD := formatInteractiveCardsMarkdown(res.InteractiveCards); cardMD != "" {
-			prefix := ""
-			if strings.TrimSpace(res.Text) != "" && !strings.HasSuffix(res.Text, "\n") {
-				prefix = "\n\n"
-			}
-			for len(cardMD) > 0 {
-				part := prefix + cardMD
-				prefix = ""
-				if len(part) > 4096 {
-					end := 4096
-					for end < len(part) && !utf8.RuneStart(part[end]) {
-						end++
-					}
-					part = part[:end]
-					cardMD = cardMD[len(part):]
-				} else {
-					cardMD = ""
+		for len(extraText) > 0 {
+			part := extraText
+			if len(part) > 4096 {
+				end := 4096
+				for end < len(part) && !utf8.RuneStart(part[end]) {
+					end++
 				}
-				_ = writeDelta(part)
+				part = part[:end]
 			}
+			extraText = extraText[len(part):]
+			_ = writeDelta(part)
 		}
 		ephemeralDeleted := false
 		if ephemeral && res.ConversationID != "" {
 			ephemeralDeleted = s.deleteEphemeralAgentConversation(acc, res.ConversationID)
-			if !sw.isCommitted() {
-				if ephemeralDeleted {
-					w.Header().Set("X-M365-Ephemeral-Deleted", "1")
-				} else {
-					w.Header().Set("X-M365-Ephemeral-Deleted", "0")
-				}
-			}
+			// Note: HTTP headers cannot be modified after SSE bytes are flushed,
+			// so streaming clients read m365.ephemeral_deleted from the final chunk.
+			// Non-streaming responses set both X-M365-Ephemeral-Deleted and the JSON field.
 		} else if !ephemeral && s.sessionResolver != nil && res.ConversationID != "" {
 			historyBody := *body
 			historyBody.Messages = append(cloneMessages(body.Messages), oaiMsg{Role: "assistant", Content: res.Text})
 			historyBody.agentID = agent.GPTID
 			s.sessionResolver.BindForAgent(tenant, explicitChatID, res.SessionID, res.ConversationID, acc.ID, &historyBody, "", r)
 		}
+		s.recordAgentSessionAndUsage(r, acc, agent, "/v1/chat/completions", true, ephemeral, res.ConversationID, prompt, finalReply, startedAt)
 		m365Meta := map[string]any{
 			"kind":              "agent",
 			"status":            interactiveCardStatus(res.InteractiveCards),
@@ -1244,14 +1323,8 @@ func (s *Server) handleOpenAIAgentChat(w http.ResponseWriter, r *http.Request, b
 		historyBody.agentID = agent.GPTID
 		s.sessionResolver.BindForAgent(tenant, explicitChatID, res.SessionID, res.ConversationID, acc.ID, &historyBody, "", r)
 	}
-	reply := res.Text
-	if cardMD := formatInteractiveCardsMarkdown(res.InteractiveCards); cardMD != "" {
-		if strings.TrimSpace(reply) == "" {
-			reply = cardMD
-		} else if !strings.Contains(reply, cardMD) {
-			reply = strings.TrimRight(reply, "\n") + "\n\n" + cardMD
-		}
-	}
+	reply := mergeAgentReplyWithCards(res.Text, res.InteractiveCards)
+	s.recordAgentSessionAndUsage(r, acc, agent, "/v1/chat/completions", false, ephemeral, res.ConversationID, prompt, reply, startedAt)
 	status := interactiveCardStatus(res.InteractiveCards)
 	m365Meta := map[string]any{
 		"kind":              "agent",

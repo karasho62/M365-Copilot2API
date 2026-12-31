@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -2273,22 +2275,73 @@ func cloneValueAny(v any) any {
 	}
 }
 
+var (
+	sensitiveCardKeySubstrings = []string{
+		"token",
+		"secret",
+		"password",
+		"authorization",
+		"cookie",
+		"apikey",
+		"api_key",
+		"credential",
+		"bearer",
+		"assertion",
+		"signature",
+		"sessionkey",
+		"vault",
+	}
+	cardJWTRegex             = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+	sensitiveCardQueryParams = regexp.MustCompile(`(?i)([?&])(access_token|token|code|sig|client_secret|api_key|key)=([^&#\s"'<>)]*)`)
+)
+
 func isSensitiveCardKey(key string) bool {
-	k := strings.ToLower(strings.TrimSpace(key))
-	switch k {
-	case "accesstoken", "access_token",
-		"refreshtoken", "refresh_token",
-		"idtoken", "id_token",
-		"authorization", "bearer",
-		"secret", "clientsecret", "client_secret",
-		"password", "apikey", "api_key",
-		"token", "cookie", "set-cookie",
-		"credential", "credentials",
-		"assertion", "codeverifier", "code_verifier":
-		return true
-	default:
+	trimmed := strings.TrimSpace(key)
+	k := strings.ToLower(trimmed)
+	if k == "" {
 		return false
 	}
+	kNorm := strings.ReplaceAll(strings.ReplaceAll(k, "-", ""), "_", "")
+	for _, sub := range sensitiveCardKeySubstrings {
+		if strings.Contains(k, sub) || strings.Contains(kNorm, sub) {
+			return true
+		}
+	}
+	if k == "sig" ||
+		strings.Contains(k, "_sig") ||
+		strings.Contains(k, "sig_") ||
+		strings.Contains(k, "-sig") ||
+		strings.Contains(k, "sig-") ||
+		strings.HasPrefix(k, "sig") && len(trimmed) > 3 && trimmed[3] >= 'A' && trimmed[3] <= 'Z' ||
+		strings.HasSuffix(trimmed, "Sig") {
+		return true
+	}
+	return false
+}
+
+func redactCardString(s string) string {
+	if s == "" {
+		return s
+	}
+	out := cardJWTRegex.ReplaceAllString(s, "[REDACTED]")
+	out = sensitiveCardQueryParams.ReplaceAllString(out, "${1}${2}=[REDACTED]")
+	return out
+}
+
+func safeCardHTTPURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	return redactCardString(u)
 }
 
 func sanitizeCardMap(src map[string]any) map[string]any {
@@ -2306,7 +2359,12 @@ func sanitizeCardMap(src map[string]any) map[string]any {
 }
 
 func sanitizeCardValue(v any) any {
+	if v == nil {
+		return nil
+	}
 	switch z := v.(type) {
+	case string:
+		return redactCardString(z)
 	case map[string]any:
 		return sanitizeCardMap(z)
 	case []any:
@@ -2315,8 +2373,41 @@ func sanitizeCardValue(v any) any {
 			cp[i] = sanitizeCardValue(item)
 		}
 		return cp
+	case []map[string]any:
+		cp := make([]any, len(z))
+		for i, item := range z {
+			cp[i] = sanitizeCardMap(item)
+		}
+		return cp
 	default:
-		return v
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v
+			}
+			cp := make([]any, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				cp[i] = sanitizeCardValue(rv.Index(i).Interface())
+			}
+			return cp
+		case reflect.Map:
+			if rv.IsNil() || rv.Type().Key().Kind() != reflect.String {
+				return v
+			}
+			out := make(map[string]any, rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				k := iter.Key().String()
+				if isSensitiveCardKey(k) {
+					continue
+				}
+				out[k] = sanitizeCardValue(iter.Value().Interface())
+			}
+			return out
+		default:
+			return v
+		}
 	}
 }
 
@@ -2442,24 +2533,31 @@ func extractCardAuthURL(v any) string {
 		}
 	case map[string]any:
 		for _, key := range []string{"authUrl", "consentUrl", "authURL", "consentURL"} {
-			if u, _ := z[key].(string); strings.TrimSpace(u) != "" {
-				return strings.TrimSpace(u)
+			if raw, _ := z[key].(string); raw != "" {
+				if u := safeCardHTTPURL(raw); u != "" {
+					return u
+				}
 			}
 		}
 		if typ, _ := z["type"].(string); strings.EqualFold(typ, "Action.OpenUrl") {
-			if u, _ := z["url"].(string); strings.TrimSpace(u) != "" {
-				return strings.TrimSpace(u)
+			if raw, _ := z["url"].(string); raw != "" {
+				if u := safeCardHTTPURL(raw); u != "" {
+					return u
+				}
 			}
 		}
-		if u, _ := z["url"].(string); strings.TrimSpace(u) != "" {
-			tu := strings.TrimSpace(u)
-			low := strings.ToLower(tu)
-			if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "http://") {
-				return tu
+		if raw, _ := z["url"].(string); raw != "" {
+			if u := safeCardHTTPURL(raw); u != "" {
+				return u
 			}
 		}
-		for _, child := range z {
-			if u := extractCardAuthURL(child); u != "" {
+		keys := make([]string, 0, len(z))
+		for k := range z {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if u := extractCardAuthURL(z[k]); u != "" {
 				return u
 			}
 		}
@@ -2552,11 +2650,17 @@ func extractInteractiveCard(m map[string]any) (InteractiveCard, bool) {
 	return InteractiveCard{
 		Kind:        interactiveCardKind(mt),
 		MessageType: mt,
-		Title:       title,
-		BodyText:    bodyText,
+		Title:       redactCardString(title),
+		BodyText:    redactCardString(bodyText),
 		AuthURL:     authURL,
 		Raw:         sanitizeCardMap(m),
 	}, true
+}
+
+// SummarizeInteractiveCards formats interactive card metadata into a plain
+// fallback text summary when upstream returns cards without assistant text.
+func SummarizeInteractiveCards(cards []InteractiveCard) string {
+	return summarizeInteractiveCards(cards)
 }
 
 func summarizeInteractiveCards(cards []InteractiveCard) string {

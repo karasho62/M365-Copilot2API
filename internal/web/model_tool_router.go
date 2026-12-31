@@ -180,9 +180,9 @@ func modelToolRouterPromptWithWorkIQ(prompt string, tools []map[string]any, choi
 		rules += `
 - Microsoft 365 organizational data (Outlook emails, Teams chats/channels, Calendar meetings, OneDrive/SharePoint files, people/directory) is searched natively by the upstream assistant without calling Available tools: respond with NO_TOOL_NEEDED unless the request requires local filesystem, shell, editing, or declared client function execution`
 	}
-	// Multi-turn: completed tool evidence (tool[...], tool_calls:, EVIDENCE_LEDGER:) was already
+	// Multi-turn: completed tool evidence (tool[...], tool_calls:, EVIDENCE_LEDGER:, NEW_EVIDENCE_LEDGER:) was already
 	// acted upon, so re-invoking those tools would duplicate work.
-	if strings.Contains(prompt, "tool_calls:") || strings.Contains(prompt, "tool[call_") || strings.Contains(prompt, "EVIDENCE_LEDGER:") {
+	if strings.Contains(prompt, "tool_calls:") || strings.Contains(prompt, "tool[call_") || strings.Contains(prompt, "EVIDENCE_LEDGER:") || strings.Contains(prompt, "NEW_EVIDENCE_LEDGER:") {
 		rules += `
 - Completed evidence must not be repeated: tool_calls/tool[call_x]/EVIDENCE_LEDGER rows are prior results already delivered to the user, never re-invoke them
 - Only start a new tool call when fresh unfinished work remains on the current request`
