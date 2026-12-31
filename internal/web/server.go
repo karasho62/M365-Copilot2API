@@ -2326,12 +2326,12 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 			answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
 		}
 	}
-	inlineRouterStream := !flags.WorkIQ && planningMode == "router" && body.Stream && len(body.Tools) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none"
+	inlineRouterStream := !flags.WorkIQ && planningMode == "router" && body.Stream && len(body.Tools) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" && !webInlineUsesPreFlightRouter(tone)
 	if planningMode == "router" {
-		if flags.WorkIQ {
+		if flags.WorkIQ || webInlineUsesPreFlightRouter(tone) {
 			if len(body.Tools) > 0 {
 				if names := declaredToolNamesSummary(body.Tools); names != "" {
-					answerPrompt += "\nAvailable local IDE client tools on follow-up turns: " + names + ". When the user asks whether you can read, search, run commands, or edit local files, answer accurately based on these available tools instead of saying local editing is unavailable. Respond naturally in the user's language without internal routing keywords."
+					answerPrompt += "\nLocal IDE workspace tools are actively connected in this session: " + names + ". When the user asks whether you can read, search, run commands, or edit local VS Code/workspace files, answer affirmatively based on these active tools (do not claim local editing is unavailable or only enabled later). Respond naturally in the user's language without emitting raw tool syntax."
 				} else {
 					answerPrompt += "\nRespond naturally in the user's language without internal routing keywords."
 				}
@@ -2375,7 +2375,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 			mcp.GlobalToolRegistry.MergeToolsForTenant(tenant, mcpTools)
 		}
 	}
-	if !inlineRouterStream {
+	if !inlineRouterStream && !(planningMode == "router" && body.Stream && webInlineUsesPreFlightRouter(tone)) {
 		req.MCPServerURL = mcpServerURL
 	}
 	return req
@@ -2829,9 +2829,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			DeviceOS: localeInfo.DeviceOS, DisableMemory: tempSession,
 		}
 	}
-	workIQRouterTone := tone
+	preFlightRouterTone := tone
+	useWebPreFlightRouter := false
 	if workIQEnabled {
-		workIQRouterTone = s.fastWorkIQRouterTone(tone, acc.ID)
+		preFlightRouterTone = s.fastWorkIQRouterTone(tone, acc.ID)
+	} else if webInlineUsesPreFlightRouter(tone) {
+		if fast := s.fastWorkIQRouterTone(tone, acc.ID); !strings.EqualFold(fast, tone) {
+			preFlightRouterTone = fast
+			useWebPreFlightRouter = true
+		}
 	}
 	routerBoundRequest := func(text string) chathub.Request {
 		r := boundRequest(text)
@@ -2841,8 +2847,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			// re-uploading the same turn attachments on every ephemeral round.
 			r.Attachments = nil
 		}
-		if workIQEnabled {
-			r.Tone = workIQRouterTone
+		if workIQEnabled || useWebPreFlightRouter {
+			r.Tone = preFlightRouterTone
 			r.ConversationID = ""
 			r.SessionID = ""
 			r.DisableMemory = true
@@ -2879,8 +2885,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		if bindingResult.ConversationID == "" {
 			return bindingResult, errors.New("tool calls require a durable chat binding")
 		}
-		steppedDownWorkIQRouter := fromWorkIQRouter && workIQEnabled && !strings.EqualFold(workIQRouterTone, tone)
-		if !steppedDownWorkIQRouter && strictModelMode() && routeForResult(bindingResult).Verification == "mismatch" {
+		steppedDownPreFlightRouter := fromWorkIQRouter && (workIQEnabled || useWebPreFlightRouter) && !strings.EqualFold(preFlightRouterTone, tone)
+		if !steppedDownPreFlightRouter && strictModelMode() && routeForResult(bindingResult).Verification == "mismatch" {
 			route := routeForResult(bindingResult)
 			return bindingResult, strictModelMismatchError{requested: route.RequestedModel, upstream: route.UpstreamModel}
 		}
@@ -2925,9 +2931,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	//   (lower TTFT) while still routing confirmed calls through
 	//   persistToolCallBinding for durable PendingToolCalls persistence.
 	if planningMode == "router" && body.Stream && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
-		if workIQEnabled {
-			routePrompt := modelToolRouterPromptWithWorkIQ(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice, true)
-			log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d tools=%d choice=%s work_iq=true router_tone=%s", requestID, len(routePrompt), len(toolMaps), normalizedToolChoiceMode(body.ToolChoice), workIQRouterTone)
+		if workIQEnabled || useWebPreFlightRouter {
+			routePrompt := modelToolRouterPromptWithWorkIQ(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice, workIQEnabled)
+			log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d tools=%d choice=%s work_iq=%t router_tone=%s", requestID, len(routePrompt), len(toolMaps), normalizedToolChoiceMode(body.ToolChoice), workIQEnabled, preFlightRouterTone)
 			routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(routePrompt))
 			log.Printf("[req-trace] id=%s stage=router_return elapsed_ms=%d err=%t", requestID, time.Since(startedAt).Milliseconds(), routeErr != nil)
 			if routeErr != nil {
@@ -2975,7 +2981,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
-		if !workIQEnabled && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
+		if !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 			// This answer turn now doubles as the tool routing round, so it
 			// keeps the router's code-interpreter opt-out and has to carry the
 			// tool definitions itself: upstream only receives req.Tools in
@@ -3054,7 +3060,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		// releases prose as soon as it is safe and holds everything from a tool
 		// fence or router marker onwards.
 		detectTools := normalizedToolChoiceMode(body.ToolChoice) != "none"
-		routerStreamTools := !workIQEnabled && planningMode == "router" && len(toolMaps) > 0 && detectTools
+		routerStreamTools := !workIQEnabled && !useWebPreFlightRouter && planningMode == "router" && len(toolMaps) > 0 && detectTools
 		emitText := func(part string) error {
 			if part == "" {
 				return nil

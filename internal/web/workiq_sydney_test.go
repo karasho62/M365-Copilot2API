@@ -658,7 +658,7 @@ func TestWorkIQFastRouterStepDownRespectsEntitlementAndToggle(t *testing.T) {
 		if calls[1].Tone != "Gpt_62_Sol_Reasoning" {
 			t.Fatalf("StreamHub answer tone = %q, want Gpt_62_Sol_Reasoning", calls[1].Tone)
 		}
-		if !strings.Contains(calls[1].MessageText, "Available local IDE client tools on follow-up turns: edit") {
+		if !strings.Contains(calls[1].MessageText, "Local IDE workspace tools are actively connected in this session: edit") {
 			t.Fatalf("StreamHub answer missing edit tool awareness: %q", calls[1].MessageText)
 		}
 	})
@@ -749,7 +749,7 @@ func TestWorkIQFastRouterStepDownRespectsEntitlementAndToggle(t *testing.T) {
 		if len(calls[1].MessageText) > maxPriorOnlyRouterContextBytes+4096 {
 			t.Fatalf("StreamHub Turn 2 prompt still bloated by prior turn tool outputs: len=%d", len(calls[1].MessageText))
 		}
-		if !strings.Contains(calls[1].MessageText, "Available local IDE client tools on follow-up turns: edit") {
+		if !strings.Contains(calls[1].MessageText, "Local IDE workspace tools are actively connected in this session: edit") {
 			t.Fatalf("StreamHub Turn 2 missing edit awareness: %q", calls[1].MessageText)
 		}
 	})

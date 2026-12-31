@@ -60,7 +60,7 @@ func TestBuildAnswerRequestMCPForwardsTools(t *testing.T) {
 func TestBuildAnswerRequestInlineRouterStreamOmitsContradictionAndDuplicatePlugins(t *testing.T) {
 	body := answerRequestTestBody()
 	body.Stream = true
-	req := buildAnswerRequest("[user]\nreview folder", "Gpt_62_Sol_Reasoning", body, agentLedger{}, "router", "http://127.0.0.1:4141/v1/mcp/sse", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{WorkIQ: false}, chathubLocale{}, false)
+	req := buildAnswerRequest("[user]\nreview folder", "Gpt_62_Chat", body, agentLedger{}, "router", "http://127.0.0.1:4141/v1/mcp/sse", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{WorkIQ: false}, chathubLocale{}, false)
 	if strings.Contains(req.Text, "Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL") {
 		t.Fatalf("inline router stream must not inject contradictory Never-emit-CALL_TOOL instruction: %q", req.Text)
 	}

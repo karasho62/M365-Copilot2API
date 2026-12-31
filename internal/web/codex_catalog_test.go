@@ -378,3 +378,56 @@ func TestModelCatalogAdvertisesPairedWorkIQAndWebVariants(t *testing.T) {
 		})
 	}
 }
+
+func TestModelCatalogIncludesAutoAndNonReasoningSelectorModels(t *testing.T) {
+	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "accounts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.Upsert(auth.TokenSet{
+		AccessToken: "selector-token", RefreshToken: "selector-refresh",
+		ExpiresAt: time.Now().Add(time.Hour), HomeOID: "selector-account", TenantID: "selector-tenant",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultRuntimeSettings()
+	cfg.EnableWorkIQ = true
+	s := &Server{
+		tokens: store,
+		settings: &settingsStore{
+			v: cfg, selectorLoaded: true,
+			selector: modelSelectorSnapshot{
+				Accounts: map[string][]selectorModel{
+					account.ID: {
+						{Tone: "Magic", Title: "Auto"},
+						{Tone: "Gpt_62_Chat", Title: "GPT-6.2"},
+						{Tone: "Gpt_62_Sol_Reasoning", Title: "GPT-6.2 Sol"},
+						{Tone: "Claude_Sonnet", Title: "Sonnet 5.5"},
+					},
+				},
+				PublicIDs: map[string]string{
+					"Magic":                "auto",
+					"Gpt_62_Chat":          "gpt-6.2-chat",
+					"Gpt_62_Sol_Reasoning": "gpt-6.2-sol",
+					"Claude_Sonnet":        "claude-sonnet",
+				},
+			},
+		},
+	}
+	byID := map[string]bool{}
+	for _, entry := range s.modelCatalog() {
+		id, _ := entry["id"].(string)
+		byID[id] = true
+	}
+	for _, want := range []string{
+		"auto", "auto-web",
+		"gpt-6.2-chat", "gpt-6.2-chat-web",
+		"gpt-6.2-sol", "gpt-6.2-sol-web",
+		"claude-sonnet", "claude-sonnet-web",
+	} {
+		if !byID[want] {
+			t.Errorf("catalog missing selector-entitled model %q; got keys=%v", want, byID)
+		}
+	}
+}

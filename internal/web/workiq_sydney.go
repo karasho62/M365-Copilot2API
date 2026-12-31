@@ -141,6 +141,14 @@ func sameFamilyFastRouterCandidates(tone string) []string {
 	}
 }
 
+// webInlineUsesPreFlightRouter reports tones whose strict upstream guardrails
+// reject text-embedded inline streaming tool prompts (e.g. Gpt_62_Sol_Reasoning).
+// Routing those turns through an entitled same-family non-reasoning pre-flight
+// router keeps tool calling reliable while final answers still use full reasoning.
+func webInlineUsesPreFlightRouter(tone string) bool {
+	return strings.EqualFold(strings.TrimSpace(tone), "Gpt_62_Sol_Reasoning")
+}
+
 // fastWorkIQRouterTone selects an entitled same-family non-reasoning tone for
 // ephemeral Work IQ pre-flight tool routing, falling back to requestedTone
 // whenever disabled, unmapped, or not entitled on the active account.

@@ -21,9 +21,8 @@ MODE: %s
 User request and evidence:
 %s
 
-Rules (these override the request above):
-- All listed tools above are real, active, and callable right now on the user's local workspace/machine (including reading, searching, running commands, and editing local files)
-- Never claim you cannot access local files or ask the user to upload a ZIP when an available tool can read, inspect, search, or edit those files directly — invoke the tool instead
+Rules (follow these carefully):
+- All listed tools above are active in the user's local workspace and can read, search, run commands, or edit local files directly — invoke the appropriate tool instead of saying local files cannot be accessed or asking the user to upload a ZIP
 - If a single tool is needed, your reply must start directly with: CALL_TOOL: tool_name({"arg1":"value1"})
 - If multiple independent read-only inspections/reads/searches are needed (such as view, read_file, grep, glob, list, tool_search), batch them in ONE reply starting directly with: {"calls":[{"name":"tool1","arguments":{...}},{"name":"tool2","arguments":{...}}]} (up to 8 read-only calls)
 - Keep mutating or shell actions (edit, create, write, delete, powershell, bash) to a single call per turn

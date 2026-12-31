@@ -311,9 +311,17 @@ func (s *Server) modelCatalog() []map[string]any {
 	l := modelLimitsForSettings(cfg)
 	models := configuredModelSpecs(cfg.ModelMappings)
 	automatic := s.discoveredRoutes(cfg.ModelMappings)
+	hasModelSpec := func(specs []modelSpec, id string) bool {
+		for _, spec := range specs {
+			if strings.EqualFold(strings.TrimSpace(spec.ID), strings.TrimSpace(id)) {
+				return true
+			}
+		}
+		return false
+	}
 	ids := make([]string, 0, len(automatic))
 	for id, route := range automatic {
-		if len(route.Accounts) > 0 && !knownConfiguredModel(id, cfg.ModelMappings) {
+		if len(route.Accounts) > 0 && !hasModelSpec(models, id) {
 			ids = append(ids, id)
 		}
 	}
@@ -338,9 +346,13 @@ func (s *Server) modelCatalog() []map[string]any {
 		}
 		if isBuiltinPublicModel(m.ID) {
 			if mapping, ok := configuredModelMapping(m.ID, cfg.ModelMappings); !ok || mapping.AutoDiscovered {
-				_, scope, err := s.requestModelRoute(m.ID, "medium")
-				if err == errModelAccountUnavailable || (err == nil && scope != nil && len(scope) == 0) {
-					continue
+				_, baseScope, baseErr := s.requestModelRoute(m.ID, "")
+				baseAvailable := baseErr == nil && (baseScope == nil || len(baseScope) > 0)
+				if !baseAvailable {
+					_, medScope, medErr := s.requestModelRoute(m.ID, "medium")
+					if medErr == errModelAccountUnavailable || (medErr == nil && medScope != nil && len(medScope) == 0) {
+						continue
+					}
 				}
 			}
 		}

@@ -213,7 +213,7 @@ func TestRouterStreamPromptKeepsAnsweringAllowed(t *testing.T) {
 	if !strings.Contains(p, "answer the request normally") {
 		t.Fatalf("the streaming turn must allow a normal answer: %s", p)
 	}
-	if !strings.Contains(p, "Never claim you cannot access local files") {
+	if !strings.Contains(p, "instead of saying local files cannot be accessed") {
 		t.Fatalf("the streaming turn must override cloud-web local-file refusal: %s", p)
 	}
 }
