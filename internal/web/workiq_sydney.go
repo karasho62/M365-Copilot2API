@@ -9,13 +9,16 @@ import (
 
 const workIQHeaderName = "X-M365-Work-IQ"
 
-// normalizeRequestedModel strips optional "copilot-365/" provider prefix and
-// "-workiq" suffix (mapping bare "workiq" -> "auto"), returning the canonical
-// model ID and whether the model name explicitly requested Work IQ.
-func normalizeRequestedModel(raw string) (canonical string, explicitWorkIQ bool) {
+// parseRequestedModelMode strips optional "copilot-365/" provider prefix and
+// explicit Work IQ mode suffixes:
+//   - "workiq" or "<model>-workiq" -> canonical model + explicit Work IQ ON
+//   - "<model>-web" or "<model>-noworkiq" -> canonical model + explicit Work IQ OFF
+//
+// Returns (canonical, workIQOverride, hasOverride).
+func parseRequestedModelMode(raw string) (canonical string, workIQOverride bool, hasOverride bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return "", false, false
 	}
 	low := strings.ToLower(s)
 	if strings.HasPrefix(low, "copilot-365/") {
@@ -23,16 +26,33 @@ func normalizeRequestedModel(raw string) (canonical string, explicitWorkIQ bool)
 		low = strings.ToLower(s)
 	}
 	if low == "workiq" {
-		return "auto", true
+		return "auto", true, true
 	}
 	if strings.HasSuffix(low, "-workiq") {
 		base := strings.TrimSpace(s[:len(s)-len("-workiq")])
 		if base == "" {
-			return "auto", true
+			return "auto", true, true
 		}
-		return base, true
+		return base, true, true
 	}
-	return s, false
+	for _, suffix := range []string{"-web", "-noworkiq"} {
+		if strings.HasSuffix(low, suffix) {
+			base := strings.TrimSpace(s[:len(s)-len(suffix)])
+			if base != "" {
+				return base, false, true
+			}
+		}
+	}
+	return s, false, false
+}
+
+// normalizeRequestedModel strips optional "copilot-365/" provider prefix and
+// explicit mode suffixes ("-workiq", "-web", "-noworkiq"; mapping bare
+// "workiq" -> "auto"), returning the canonical model ID and whether the model
+// name explicitly requested Work IQ.
+func normalizeRequestedModel(raw string) (canonical string, explicitWorkIQ bool) {
+	canonical, override, hasOverride := parseRequestedModelMode(raw)
+	return canonical, hasOverride && override
 }
 
 func parseBoolHeader(v string) (val bool, ok bool) {
@@ -50,8 +70,8 @@ func parseBoolHeader(v string) (val bool, ok bool) {
 // should be enabled for a request, in priority order:
 //  1. X-M365-Work-IQ header (1/true/yes/on -> true, 0/false/no/off -> false)
 //  2. metadata.work_iq boolean in the request body
-//  3. Explicit "-workiq" model suffix or "workiq" model alias
-//  4. Global cfg.EnableWorkIQ (applies to ALL models when enabled)
+//  3. Explicit model suffix ("-workiq"/"workiq" -> true, "-web"/"-noworkiq" -> false)
+//  4. Global cfg.EnableWorkIQ (applies to ALL models without an explicit override)
 func resolveWorkIQEnabled(r *http.Request, body *oaiReq, cfg runtimeSettings) bool {
 	if r != nil {
 		if v, ok := parseBoolHeader(r.Header.Get(workIQHeaderName)); ok {
@@ -62,8 +82,8 @@ func resolveWorkIQEnabled(r *http.Request, body *oaiReq, cfg runtimeSettings) bo
 		return *body.Metadata.WorkIQ
 	}
 	if body != nil {
-		if _, explicit := normalizeRequestedModel(body.Model); explicit {
-			return true
+		if _, override, hasOverride := parseRequestedModelMode(body.Model); hasOverride {
+			return override
 		}
 	}
 	return cfg.EnableWorkIQ

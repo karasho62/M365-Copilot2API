@@ -30,6 +30,7 @@ type capturedSydneyCall struct {
 	Tone              string
 	ProductThreadType string
 	OptionsSets       []string
+	MessageText       string
 }
 
 func newSydneyWorkIQTestHarness(t *testing.T, enableWorkIQ bool) (*Server, func() []capturedSydneyCall) {
@@ -67,6 +68,10 @@ func newSydneyWorkIQTestHarness(t *testing.T, enableWorkIQ bool) (*Server, func(
 			}
 			tone, _ := arg["tone"].(string)
 			ptt, _ := arg["productThreadType"].(string)
+			msgText := ""
+			if mObj, ok := arg["message"].(map[string]any); ok {
+				msgText, _ = mObj["text"].(string)
+			}
 			mu.Lock()
 			calls = append(calls, capturedSydneyCall{
 				Path:              r.URL.Path,
@@ -78,6 +83,7 @@ func newSydneyWorkIQTestHarness(t *testing.T, enableWorkIQ bool) (*Server, func(
 				Tone:              tone,
 				ProductThreadType: ptt,
 				OptionsSets:       opts,
+				MessageText:       msgText,
 			})
 			mu.Unlock()
 		}
@@ -104,7 +110,7 @@ func newSydneyWorkIQTestHarness(t *testing.T, enableWorkIQ bool) (*Server, func(
 					recordArg(msg.Arguments[0])
 					replyText := "Grounded Work IQ reply"
 					if mObj, ok := msg.Arguments[0]["message"].(map[string]any); ok {
-						if txt, _ := mObj["text"].(string); strings.Contains(txt, "NO_TOOL_NEEDED") {
+						if txt, _ := mObj["text"].(string); strings.Contains(txt, "You are a tool selection assistant") && strings.Contains(txt, "NO_TOOL_NEEDED") {
 							replyText = "NO_TOOL_NEEDED"
 						}
 					}
@@ -264,6 +270,71 @@ func TestSydneyWorkIQOverridesPriority(t *testing.T) {
 		}
 	})
 
+	t.Run("model -web and -noworkiq suffixes opt out of global enableWorkIQ", func(t *testing.T) {
+		s, getCalls := newSydneyWorkIQTestHarness(t, true)
+		cases := []struct {
+			name     string
+			model    string
+			wantTone string
+		}{
+			{"gpt-5.6-reasoning-web", "gpt-5.6-reasoning-web", "Gpt_5_6_Reasoning"},
+			{"gpt-5.6-reasoning-noworkiq", "gpt-5.6-reasoning-noworkiq", "Gpt_5_6_Reasoning"},
+			{"auto-web", "auto-web", "Magic"},
+			{"provider prefixed -web", "copilot-365/gpt-5.6-reasoning-web", "Gpt_5_6_Reasoning"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				before := len(getCalls())
+				body := `{"model":"` + tc.model + `","metadata":{"copilot_temp_session":true},"messages":[{"role":"user","content":"review code"}]}`
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+				rr := httptest.NewRecorder()
+				s.openaiChat(rr, req)
+				if rr.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+				}
+				calls := getCalls()
+				if len(calls) != before+1 {
+					t.Fatalf("expected 1 call, got %d", len(calls)-before)
+				}
+				c := calls[len(calls)-1]
+				if c.Agent != "web" || c.Scenario != "OfficeWebPaidCopilot" || c.Tone != tc.wantTone {
+					t.Fatalf("expected web+OfficeWebPaidCopilot tone=%q, got %+v", tc.wantTone, c)
+				}
+				var out map[string]any
+				_ = json.Unmarshal(rr.Body.Bytes(), &out)
+				if out["m365"].(map[string]any)["work_iq"] != false {
+					t.Fatalf("expected m365.work_iq=false, got %v", out["m365"])
+				}
+			})
+		}
+	})
+
+	t.Run("header and metadata override model -web and -workiq suffixes", func(t *testing.T) {
+		s, getCalls := newSydneyWorkIQTestHarness(t, true)
+		// Header X-M365-Work-IQ: 1 overrides -web suffix
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.6-reasoning-web","metadata":{"copilot_temp_session":true},"messages":[{"role":"user","content":"mail"}]}`))
+		req.Header.Set("X-M365-Work-IQ", "1")
+		rr := httptest.NewRecorder()
+		s.openaiChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("header=1 override status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if c := getCalls()[len(getCalls())-1]; c.Agent != "work" {
+			t.Fatalf("expected header=1 to override -web to agent=work, got %+v", c)
+		}
+
+		// metadata.work_iq=false overrides -workiq suffix
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.6-reasoning-workiq","metadata":{"copilot_temp_session":true,"work_iq":false},"messages":[{"role":"user","content":"code"}]}`))
+		rr2 := httptest.NewRecorder()
+		s.openaiChat(rr2, req2)
+		if rr2.Code != http.StatusOK {
+			t.Fatalf("metadata=false override status=%d body=%s", rr2.Code, rr2.Body.String())
+		}
+		if c := getCalls()[len(getCalls())-1]; c.Agent != "web" {
+			t.Fatalf("expected metadata.work_iq=false to override -workiq to agent=web, got %+v", c)
+		}
+	})
+
 	t.Run("header, metadata, and model suffix enable Work IQ when global disabled", func(t *testing.T) {
 		s, getCalls := newSydneyWorkIQTestHarness(t, false)
 		cases := []struct {
@@ -311,6 +382,9 @@ func TestModelRouteMagicAutoVerifiedUnderStrictMode(t *testing.T) {
 	}
 	if got := modelRoute("gpt-5.6-reasoning-workiq", "Gpt_5_6_Reasoning", "gpt-5.6-reasoning"); got.Verification != "verified" {
 		t.Fatalf("gpt-5.6-reasoning-workiq route = %+v, want verified", got)
+	}
+	if got := modelRoute("gpt-5.6-reasoning-web", "Gpt_5_6_Reasoning", "gpt-5.6-reasoning"); got.Verification != "verified" {
+		t.Fatalf("gpt-5.6-reasoning-web route = %+v, want verified", got)
 	}
 	if got := modelRoute("gpt-5.6-reasoning", "Gpt_5_6_Reasoning", "gpt-5.2"); got.Verification != "mismatch" {
 		t.Fatalf("mismatched concrete model route = %+v, want mismatch", got)
@@ -467,4 +541,71 @@ func TestSydneyWorkIQToolRouterDoesNotPolluteStreamHubAnswer(t *testing.T) {
 	if routerCall.ConversationID == answerCall.ConversationID {
 		t.Fatalf("StreamHub answer reused ephemeral router conversationId %q", answerCall.ConversationID)
 	}
+}
+
+func TestVSCodeMultiUserTurnPreservedAcrossWebAndWorkIQStreaming(t *testing.T) {
+	s, getCalls := newSydneyWorkIQTestHarness(t, true)
+	cfg := s.settings.get()
+	cfg.ToolPlanningMode = "router"
+	s.settings.v = cfg
+	payloadFor := func(model string) string {
+		b, _ := json.Marshal(map[string]any{
+			"model":  model,
+			"stream": true,
+			"metadata": map[string]any{
+				"copilot_temp_session": true,
+			},
+			"tools": []map[string]any{{
+				"type": "function",
+				"function": map[string]any{
+					"name":       "list_dir",
+					"parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}},
+				},
+			}},
+			"messages": []map[string]any{
+				{"role": "system", "content": "Follow project rules."},
+				{"role": "user", "content": "<system_reminder><environment_limitations>not sandboxed</environment_limitations></system_reminder>"},
+				{"role": "user", "content": "<current_datetime>2026-12-31T14:44:57+08:00</current_datetime>\n\n[Ticketing System] Please review the folder contents deeply."},
+				{"role": "user", "content": "Image file at path iconblob.png"},
+				{"role": "user", "content": "<system_reminder>IMPORTANT: There are additional deferred tools available.</system_reminder>"},
+			},
+		})
+		return string(b)
+	}
+
+	t.Run("web suffix runs single inline stream with real prompt intact", func(t *testing.T) {
+		before := len(getCalls())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payloadFor("gpt-5.6-reasoning-web")))
+		rr := httptest.NewRecorder()
+		s.openaiChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		calls := getCalls()[before:]
+		if len(calls) != 1 || calls[0].Agent != "web" {
+			t.Fatalf("expected 1 inline agent=web call, got %+v", calls)
+		}
+		if !strings.Contains(calls[0].MessageText, "Please review the folder contents deeply.") {
+			t.Fatalf("inline stream prompt dropped primary user question: %q", calls[0].MessageText)
+		}
+	})
+
+	t.Run("workiq default keeps real prompt in both router and StreamHub answer", func(t *testing.T) {
+		before := len(getCalls())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payloadFor("gpt-5.6-reasoning")))
+		rr := httptest.NewRecorder()
+		s.openaiChat(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		calls := getCalls()[before:]
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls (router + StreamHub answer), got %d: %+v", len(calls), calls)
+		}
+		for i, c := range calls {
+			if !strings.Contains(c.MessageText, "Please review the folder contents deeply.") {
+				t.Fatalf("call[%d] (%s) dropped primary user question: %q", i, c.Agent, c.MessageText)
+			}
+		}
+	})
 }

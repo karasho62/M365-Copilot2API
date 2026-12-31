@@ -132,3 +132,109 @@ func TestCompletionGuardRejectsUnsupportedSuccess(t *testing.T) {
 		t.Fatal("honest incomplete response rejected")
 	}
 }
+
+func TestActiveMessagesPreservesContiguousUserTurn(t *testing.T) {
+	msgs := []oaiMsg{
+		{Role: "system", Content: "Follow workspace rules."},
+		{Role: "user", Content: "<system_reminder>\n<environment_limitations>not sandboxed</environment_limitations>\n</system_reminder>"},
+		{Role: "user", Content: "<current_datetime>2026-12-31T14:44:57+08:00</current_datetime>\n\n[Ticketing System] 你先review一下吧，深入folder裡面的內容"},
+		{Role: "user", Content: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AAA="}}}},
+		{Role: "user", Content: "Image file at path iconblob.png"},
+		{Role: "user", Content: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,BBB="}}}},
+		{Role: "user", Content: "<system_reminder>IMPORTANT: There are additional deferred tools available to you.</system_reminder>"},
+	}
+
+	active := activeMessages(msgs)
+	if len(active) != 6 {
+		t.Fatalf("expected all 6 contiguous user messages, got %d", len(active))
+	}
+	prompt := currentUserTaskPrompt(msgs, "")
+	if !strings.Contains(prompt, "你先review一下吧") {
+		t.Fatalf("currentUserTaskPrompt dropped user question: %q", prompt)
+	}
+	if !strings.Contains(prompt, "deferred tools") {
+		t.Fatalf("currentUserTaskPrompt missing trailing reminder: %q", prompt)
+	}
+	_, atts := flattenPromptMessages(active, nil)
+	if len(atts) != 2 {
+		t.Fatalf("expected 2 attachments preserved from activeMessages, got %d", len(atts))
+	}
+}
+
+func TestActiveMessagesIsolatesPriorTurnsAndHandlesInterleavedDeveloper(t *testing.T) {
+	msgs := []oaiMsg{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "turn-1 question"},
+		{Role: "assistant", ToolCalls: []map[string]any{{"id": "old1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+		{Role: "tool", ToolCallID: "old1", Content: "old result"},
+		{Role: "assistant", Content: "turn-1 answer"},
+		{Role: " User ", Content: "turn-2 primary question"},
+		{Role: "developer", Content: "turn-2 inline hint"},
+		{Role: "user", Content: "turn-2 trailing reminder"},
+		{Role: "assistant", ToolCalls: []map[string]any{{"id": "new1", "type": "function", "function": map[string]any{"name": "list_dir", "arguments": "{}"}}}},
+		{Role: "tool", ToolCallID: "new1", Content: "new result"},
+	}
+
+	active := activeMessages(msgs)
+	if len(active) != 5 {
+		t.Fatalf("expected active slice starting at turn-2 primary question (len=5), got len=%d: %+v", len(active), active)
+	}
+	if got := contentToString(active[0].Content); got != "turn-2 primary question" {
+		t.Fatalf("active[0] = %q, want turn-2 primary question", got)
+	}
+	ledger := buildAgentLedger(active)
+	if ledger.ToolRounds != 1 || len(ledger.Completed) != 1 || ledger.Completed[0].ID != "new1" {
+		t.Fatalf("expected only turn-2 tool round in active ledger, got %+v", ledger)
+	}
+	prompt := currentUserTaskPrompt(msgs, "")
+	if strings.Contains(prompt, "turn-1 question") {
+		t.Fatalf("currentUserTaskPrompt leaked turn-1 question: %q", prompt)
+	}
+	if !strings.Contains(prompt, "turn-2 primary question") || !strings.Contains(prompt, "turn-2 trailing reminder") {
+		t.Fatalf("currentUserTaskPrompt missing turn-2 user parts: %q", prompt)
+	}
+}
+
+func TestConversationTitleSkipsLeadingSystemReminders(t *testing.T) {
+	msgs := []oaiMsg{
+		{Role: "system", Content: "system rules"},
+		{Role: "user", Content: "<system_reminder>\n<environment_limitations>not sandboxed</environment_limitations>\n</system_reminder>"},
+		{Role: "user", Content: "<current_datetime>2026-12-31T14:44:57+08:00</current_datetime>\n\n[Ticketing System] Review folder contents\n\n<system_reminder>workspace tree</system_reminder>"},
+	}
+	got := conversationTitle(msgs)
+	if got != "[Ticketing System] Review folder contents" {
+		t.Fatalf("conversationTitle = %q, want %q", got, "[Ticketing System] Review folder contents")
+	}
+
+	onlyReminder := []oaiMsg{
+		{Role: "user", Content: "<system_reminder>only metadata</system_reminder>"},
+	}
+	if fb := conversationTitle(onlyReminder); !strings.Contains(fb, "only metadata") {
+		t.Fatalf("fallback title lost metadata-only message: %q", fb)
+	}
+}
+
+func TestSlidingWindowPinsOpeningUserTurnText(t *testing.T) {
+	msgs := []oaiMsg{
+		{Role: "system", Content: "short sys"},
+		{Role: "user", Content: "<system_reminder><environment_limitations>env note</environment_limitations></system_reminder>"},
+		{Role: "user", Content: "PRIMARY_OPENING_QUESTION: review Ticketing System"},
+		{Role: "user", Content: "<system_reminder>" + strings.Repeat("deferred tool schema ", 60) + "</system_reminder>"},
+		{Role: "assistant", Content: strings.Repeat("middle assistant response ", 180)},
+		{Role: "user", Content: strings.Repeat("middle user follow-up ", 180)},
+		{Role: "assistant", Content: "latest assistant turn"},
+		{Role: "user", Content: "latest user turn"},
+	}
+
+	out, truncated, err := slidingWindow(msgs, 160)
+	if err != nil {
+		t.Fatalf("slidingWindow returned error: %v", err)
+	}
+	if !truncated {
+		t.Fatal("expected slidingWindow to truncate long middle turns")
+	}
+	joined, _ := flattenPromptMessages(out, nil)
+	if !strings.Contains(joined, "PRIMARY_OPENING_QUESTION: review Ticketing System") {
+		t.Fatalf("slidingWindow dropped substantive opening user prompt: %q", joined)
+	}
+}

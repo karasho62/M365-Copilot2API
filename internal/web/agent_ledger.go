@@ -268,17 +268,44 @@ func maxToolRounds() int {
 	}
 	return 32
 }
+func isUserMessageRole(role string) bool {
+	return strings.EqualFold(strings.TrimSpace(role), "user")
+}
+
+func isSystemMessageRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "system", "developer":
+		return true
+	default:
+		return false
+	}
+}
+
 func activeMessages(messages []oaiMsg) []oaiMsg {
 	last := -1
 	for i, m := range messages {
-		if m.Role == "user" {
+		if isUserMessageRole(m.Role) {
 			last = i
 		}
 	}
-	if last <= 0 {
+	if last < 0 {
 		return messages
 	}
-	return messages[last:]
+	first := last
+	for i := last - 1; i >= 0; i-- {
+		if isUserMessageRole(messages[i].Role) {
+			first = i
+			continue
+		}
+		if isSystemMessageRole(messages[i].Role) {
+			continue
+		}
+		break
+	}
+	if first <= 0 {
+		return messages
+	}
+	return messages[first:]
 }
 func completionEvidenceAllows(answer string, l agentLedger) bool {
 	if len(l.Pending) > 0 {

@@ -688,6 +688,94 @@ func continuityClientResult(t *testing.T, w *httptest.ResponseRecorder, stream b
 	return assistant, content.String()
 }
 
+func TestVSCodeMultiUserTurnToolRoutingPreservesPrimaryQuestion(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("M365_MASTER_KEY", "vscode-multi-user-test-key")
+	t.Setenv("M365_SESSION_CACHE", filepath.Join(dir, "sessions.json"))
+	t.Setenv("M365_CONVERSATION_CACHE", filepath.Join(dir, "conversations.json"))
+	t.Setenv("M365_USER_SESSION_CACHE", filepath.Join(dir, "users.json"))
+	t.Setenv("M365_USAGE_LOG", filepath.Join(dir, "usage.jsonl"))
+
+	fake := newContinuityFake()
+	fake.multiFileMode = true
+	wsServer := httptest.NewTLSServer(http.HandlerFunc(fake.websocketHandler))
+	defer wsServer.Close()
+	dialer := &websocket.Dialer{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, wsServer.Listener.Addr().String())
+		},
+	}
+	client := &chathub.Client{HTTPHeader: make(http.Header), Dialer: dialer}
+	store, err := auth.OpenStore(filepath.Join(dir, "accounts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(auth.TokenSet{
+		AccessToken: "synthetic-token", RefreshToken: "synthetic-refresh",
+		ExpiresAt: time.Now().Add(time.Hour), HomeOID: "vscode-multi-user-account", TenantID: "vscode-multi-user-tenant",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	settings := defaultRuntimeSettings()
+	settings.ToolPlanningMode = "router"
+	s := &Server{
+		tokens: store, accountPool: newAccountHealth(), accountConcurrency: newAccountConcurrency(), chat: client,
+		sessions: openSessionStore(), userSessions: openUserSessionStore(30 * time.Minute),
+		sessionResolver: openSessionResolver(), conversationManager: openConversationManager(),
+		settings: &settingsStore{v: settings}, convCache: newConversationCache(), contextAffinity: newContextAffinity(),
+		usage: &usageLog{Path: filepath.Join(dir, "usage.jsonl"), persist: &persistStore{flush: func() error { return nil }}},
+	}
+	healthPingMu.Lock()
+	healthPingSeen["vscode-multi-user-account"] = time.Now()
+	healthPingMu.Unlock()
+	t.Cleanup(func() {
+		healthPingMu.Lock()
+		delete(healthPingSeen, "vscode-multi-user-account")
+		healthPingMu.Unlock()
+	})
+
+	tools := []map[string]any{{"type": "function", "function": map[string]any{
+		"name": "read_file", "parameters": map[string]any{
+			"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}},
+			"required": []string{"path"}, "additionalProperties": false,
+		},
+	}}}
+	// Simulate VS Code Copilot Chat splitting a single user turn into multiple
+	// consecutive role=user messages with trailing <system_reminder>.
+	messages := []map[string]any{
+		{"role": "system", "content": "You are a coding assistant."},
+		{"role": "user", "content": "<system_reminder><environment_limitations>not sandboxed</environment_limitations></system_reminder>"},
+		{"role": "user", "content": "<current_datetime>2026-12-31T14:44:57+08:00</current_datetime>\n\nRead README.md and GLOSSARY.md, then explain both."},
+		{"role": "user", "content": "Image file at path iconblob.png"},
+		{"role": "user", "content": "<system_reminder>IMPORTANT: There are additional deferred tools available.</system_reminder>"},
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":       "gpt-5.5-web",
+		"messages":    messages,
+		"tools":       tools,
+		"tool_choice": "auto",
+		"stream":      true,
+	})
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(payload)))
+	r.Header.Set("Authorization", "Bearer vscode-key")
+	r.Header.Set(sessionHeaderName, "vscode-multi-user-chat")
+	w := httptest.NewRecorder()
+	s.openaiChat(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	assistant, _ := continuityClientResult(t, w, true)
+	if len(assistant.ToolCalls) != 1 {
+		t.Fatalf("expected tool call triggered by middle user message, got %d calls: body=%s", len(assistant.ToolCalls), w.Body.String())
+	}
+	fn, _ := assistant.ToolCalls[0]["function"].(map[string]any)
+	if fn["name"] != "read_file" {
+		t.Fatalf("unexpected tool call %+v", fn)
+	}
+}
+
 func waitForContinuityDeletes(t *testing.T, fake *continuityFake) {
 	t.Helper()
 	quietUntil := time.Now().Add(200 * time.Millisecond)

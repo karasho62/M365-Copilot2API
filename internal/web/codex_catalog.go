@@ -321,7 +321,12 @@ func (s *Server) modelCatalog() []map[string]any {
 	for _, id := range ids {
 		models = append(models, modelSpec{ID: id, Owner: "microsoft-365", DisplayName: automatic[id].Title, Tools: true})
 	}
-	out := make([]map[string]any, 0, len(models))
+	plannedIDs := make(map[string]bool, len(models))
+	for _, m := range models {
+		plannedIDs[strings.ToLower(strings.TrimSpace(m.ID))] = true
+	}
+	emittedIDs := make(map[string]bool, len(models)*2)
+	out := make([]map[string]any, 0, len(models)*2)
 	for _, m := range models {
 		if mapping, ok := configuredModelMapping(m.ID, cfg.ModelMappings); ok && mapping.AutoDiscovered {
 			if route, found := automatic[strings.ToLower(m.ID)]; !found || len(route.Accounts) == 0 {
@@ -367,6 +372,14 @@ func (s *Server) modelCatalog() []map[string]any {
 			displayName = m.ID
 		}
 		meta := map[string]any{"route_status": "configured", "identity_verification": "per_response"}
+		if !m.Image {
+			_, override, hasOverride := parseRequestedModelMode(m.ID)
+			if hasOverride {
+				meta["work_iq"] = override
+			} else {
+				meta["work_iq"] = cfg.EnableWorkIQ
+			}
+		}
 		if route, ok := automatic[m.ID]; ok {
 			meta["account_count"] = len(route.Accounts)
 			meta["auto_discovered"] = true
@@ -410,7 +423,43 @@ func (s *Server) modelCatalog() []map[string]any {
 		if !m.Image {
 			entry["supported_endpoints"] = []string{"/responses"}
 		}
+		lowID := strings.ToLower(strings.TrimSpace(m.ID))
+		emittedIDs[lowID] = true
 		out = append(out, entry)
+
+		// Pair each chat model with its opposite Work IQ mode variant so IDE
+		// clients (Copilot, Trae, Cline, Cursor) can select Web vs Work IQ
+		// directly from /v1/models without custom HTTP headers.
+		if !m.Image {
+			if _, _, hasOverride := parseRequestedModelMode(m.ID); !hasOverride {
+				suffix, label, variantWorkIQ := "-workiq", " (Work IQ)", true
+				if cfg.EnableWorkIQ {
+					suffix, label, variantWorkIQ = "-web", " (Web)", false
+				}
+				variantID := m.ID + suffix
+				lowVariant := strings.ToLower(variantID)
+				if !plannedIDs[lowVariant] && !emittedIDs[lowVariant] {
+					variantMeta := make(map[string]any, len(meta)+1)
+					for k, v := range meta {
+						variantMeta[k] = v
+					}
+					variantMeta["work_iq"] = variantWorkIQ
+					variantMeta["base_model"] = m.ID
+
+					variantEntry := make(map[string]any, len(entry))
+					for k, v := range entry {
+						variantEntry[k] = v
+					}
+					variantEntry["id"] = variantID
+					variantEntry["slug"] = variantID
+					variantEntry["display_name"] = displayName + label
+					variantEntry["m365"] = variantMeta
+
+					emittedIDs[lowVariant] = true
+					out = append(out, variantEntry)
+				}
+			}
+		}
 	}
 	return out
 }

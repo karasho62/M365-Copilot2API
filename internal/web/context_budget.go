@@ -174,6 +174,19 @@ func slidingWindow(messages []oaiMsg, budget int) ([]oaiMsg, bool, error) {
 			anchorIdx = idx
 		}
 	}
+	var anchorExtra []int
+	if anchorIdx != -1 {
+		for idx := anchorIdx + 1; idx < len(atoms); idx++ {
+			if atoms[idx].Kind == kindUser {
+				anchorExtra = append(anchorExtra, idx)
+				continue
+			}
+			if atoms[idx].Kind == kindSystem {
+				continue
+			}
+			break
+		}
+	}
 	var p1Indices []int
 	for idx := len(atoms) - 1; idx >= 0; idx-- {
 		if atoms[idx].Kind == kindTool {
@@ -208,6 +221,32 @@ func slidingWindow(messages []oaiMsg, budget int) ([]oaiMsg, bool, error) {
 	}
 	if anchorIdx != -1 {
 		selected[anchorIdx] = true
+	}
+	atomHasSubstantiveUserText := func(a contextAtom) bool {
+		for _, m := range a.Msgs {
+			if stripConversationTitleMetadata(contentToString(m.Content)) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, idx := range anchorExtra {
+		if selected[idx] || !atomHasSubstantiveUserText(atoms[idx]) {
+			continue
+		}
+		if tok := atoms[idx].Tokens; tok <= remaining {
+			selected[idx] = true
+			remaining -= tok
+		}
+	}
+	for _, idx := range anchorExtra {
+		if selected[idx] {
+			continue
+		}
+		if tok := atoms[idx].Tokens; tok <= remaining {
+			selected[idx] = true
+			remaining -= tok
+		}
 	}
 	for idx := len(atoms) - 1; idx >= 0; idx-- {
 		if selected[idx] {

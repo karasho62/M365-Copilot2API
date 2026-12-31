@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -231,21 +232,50 @@ func (s *Server) handleM365ConversationDetail(w http.ResponseWriter, r *http.Req
 	})
 }
 
+var (
+	systemReminderTagPattern  = regexp.MustCompile(`(?is)<system_reminder\b[^>]*>.*?</system_reminder>`)
+	currentDatetimeTagPattern = regexp.MustCompile(`(?is)<current_datetime\b[^>]*>.*?</current_datetime>`)
+)
+
+func stripConversationTitleMetadata(text string) string {
+	cleaned := systemReminderTagPattern.ReplaceAllString(text, " ")
+	cleaned = currentDatetimeTagPattern.ReplaceAllString(cleaned, " ")
+	return strings.Join(strings.Fields(strings.TrimSpace(cleaned)), " ")
+}
+
+func truncateConversationTitle(text string) string {
+	text = strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+	if text == "" {
+		return "Untitled conversation"
+	}
+	runes := []rune(text)
+	if len(runes) > 120 {
+		return string(runes[:120]) + "..."
+	}
+	return text
+}
+
 func conversationTitle(messages []oaiMsg) string {
+	var fallback string
 	for _, message := range messages {
-		if message.Role != "user" {
+		if !isUserMessageRole(message.Role) {
 			continue
 		}
-		text := strings.TrimSpace(contentToString(message.Content))
-		text = strings.Join(strings.Fields(text), " ")
-		if text == "" {
+		raw := strings.TrimSpace(contentToString(message.Content))
+		if raw == "" {
 			continue
 		}
-		runes := []rune(text)
-		if len(runes) > 120 {
-			return string(runes[:120]) + "..."
+		if fallback == "" {
+			fallback = raw
 		}
-		return text
+		cleaned := stripConversationTitleMetadata(raw)
+		if cleaned == "" {
+			continue
+		}
+		return truncateConversationTitle(cleaned)
+	}
+	if fallback != "" {
+		return truncateConversationTitle(fallback)
 	}
 	return "Untitled conversation"
 }

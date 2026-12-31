@@ -318,3 +318,63 @@ func TestResponsesReasoningConvertsToOpenAI(t *testing.T) {
 		t.Fatalf("effort=%q", o.ReasoningEffort)
 	}
 }
+
+func TestModelCatalogAdvertisesPairedWorkIQAndWebVariants(t *testing.T) {
+	for _, enableWorkIQ := range []bool{true, false} {
+		name := "enableWorkIQ=false"
+		wantBaseWorkIQ := false
+		wantSuffix := "-workiq"
+		wantVariantWorkIQ := true
+		if enableWorkIQ {
+			name = "enableWorkIQ=true"
+			wantBaseWorkIQ = true
+			wantSuffix = "-web"
+			wantVariantWorkIQ = false
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := defaultRuntimeSettings()
+			cfg.EnableWorkIQ = enableWorkIQ
+			s := &Server{settings: &settingsStore{v: cfg}}
+
+			catalog := s.modelCatalog()
+			byID := make(map[string]map[string]any, len(catalog))
+			for _, entry := range catalog {
+				id, _ := entry["id"].(string)
+				if byID[id] != nil {
+					t.Fatalf("duplicate catalog entry %q", id)
+				}
+				byID[id] = entry
+			}
+
+			for _, baseID := range []string{"gpt-6.2-sol", "claude-sonnet"} {
+				base := byID[baseID]
+				if base == nil {
+					t.Fatalf("missing base model %q", baseID)
+				}
+				if got := base["m365"].(map[string]any)["work_iq"]; got != wantBaseWorkIQ {
+					t.Fatalf("%s m365.work_iq = %v, want %v", baseID, got, wantBaseWorkIQ)
+				}
+
+				variantID := baseID + wantSuffix
+				variant := byID[variantID]
+				if variant == nil {
+					t.Fatalf("missing paired variant %q", variantID)
+				}
+				meta := variant["m365"].(map[string]any)
+				if meta["work_iq"] != wantVariantWorkIQ {
+					t.Fatalf("%s m365.work_iq = %v, want %v", variantID, meta["work_iq"], wantVariantWorkIQ)
+				}
+				if meta["base_model"] != baseID {
+					t.Fatalf("%s m365.base_model = %v, want %q", variantID, meta["base_model"], baseID)
+				}
+			}
+
+			// Image models must not emit -web or -workiq variants.
+			for _, forbidden := range []string{"flux-3-web", "flux-3-workiq", "flux-4-web", "flux-4-workiq"} {
+				if byID[forbidden] != nil {
+					t.Fatalf("image model unexpectedly emitted variant %q", forbidden)
+				}
+			}
+		})
+	}
+}
